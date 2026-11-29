@@ -10,9 +10,11 @@ import logging
 import sys
 
 from src.core.json_logging import (
+    DroppingQueueHandler,
     HealthCheckAccessFilter,
     JsonLogFormatter,
     configure_json_logging,
+    flush_logs,
 )
 from src.core.request_context import set_correlation_ids
 
@@ -112,7 +114,7 @@ def test_한글이_이스케이프되지_않는다():
     assert "한글 로그" in line
 
 
-def test_핸들러는_stdout으로_낸다():
+def test_핸들러는_stdout으로_낸다(capfd):
     """logging.StreamHandler()의 기본은 stderr다. 명시하지 않으면 전부 stderr로 나간다.
 
     백엔드 logback ConsoleAppender는 기본이 System.out이라, 맞추지 않으면 같은 인덱스에서
@@ -126,7 +128,13 @@ def test_핸들러는_stdout으로_낸다():
         configure_json_logging()
 
         assert len(root.handlers) == 1
-        assert root.handlers[0].stream is sys.stdout
+        # 표준 출력이 막혀도 기다리지 않게 큐를 거쳐 작업 스레드가 stdout에 쓴다(KNK-2239).
+        assert isinstance(root.handlers[0], DroppingQueueHandler)
+        logging.getLogger("knk852").info("stdout으로 낸다")
+        flush_logs()
+        out, err = capfd.readouterr()
+        assert '"message": "stdout으로 낸다"' in out
+        assert err == ""
     finally:
         root.handlers[:] = saved_handlers
         root.setLevel(saved_level)
