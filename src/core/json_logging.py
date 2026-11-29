@@ -12,10 +12,15 @@
 로깅 라이브러리를 하나 더 들일 이유가 없다.
 """
 
+import atexit
+import contextvars
 import datetime as dt
 import json
 import logging
-import sys
+import logging.handlers
+import os
+import queue
+import threading
 
 from src.core.request_context import get_correlation_ids
 from src.core.tracing import log_context
@@ -114,8 +119,89 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+# 표준 출력이 막혀도 로그 호출이 기다리지 않게 큐를 거쳐 별도 스레드가 쓴다(KNK-2239).
+# uvicorn은 이벤트 루프 한 스레드에서 요청을 처리하므로, stdout을 받는 쪽(컨테이너 런타임)이 멈춰
+# 로그 한 줄이 막히면 health를 포함한 모든 요청이 멈춘다.
+# 큐 크기 1024: 출력이 흐르면 작업 스레드가 바로 비우므로 요청 처리 속도로는 차지 않는다. 큐에는 JSON 문자열을
+# 이미 만든 레코드가 쌓인다. 실측으로 일반 로그 약 1.1KB, 예외 로그 약 2.6KB라 가득 차도 1~3MB이고,
+# 서로 다른 프레임이 많은 예외(건당 20KB로 잡아도)가 가득 차도 약 20MB라 메모리 상한(512m)에 부담이 없다.
+LOG_QUEUE_SIZE = 1024
+# 종료 때 큐를 비우며 기다리는 최대 시간. 출력이 막혀 있으면 이 시간 뒤 포기한다(작업 스레드는 데몬이다).
+LOG_FLUSH_TIMEOUT_SECONDS = 1.0
+_STDOUT_FD = 1
+
+
+class DroppingQueueHandler(logging.handlers.QueueHandler):
+    """큐가 차면 기다리지 않고 버리고, 다음에 자리가 나면 버린 건수를 WARN 한 줄로 먼저 남긴다.
+
+    JSON 변환(prepare)은 호출한 스레드에서 한다. 상관관계 식별자와 트레이스 ID가 contextvar에 있어
+    작업 스레드에서는 읽을 수 없기 때문이다. Handler.handle이 잠금 안에서 부르므로 건수는 정확하다.
+    """
+
+    def __init__(self, log_queue: queue.Queue) -> None:
+        super().__init__(log_queue)
+        self.dropped = 0
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        record = super().prepare(record)
+        # 3.11의 prepare는 stack_info를 지우지 않는다. 이미 JSON에 들어 있어 남기면 한 번 더 붙는다.
+        record.stack_info = None
+        return record
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            if self.dropped:
+                self.queue.put_nowait(self._dropped_warning())
+                self.dropped = 0
+            self.queue.put_nowait(record)
+        except queue.Full:
+            self.dropped += 1
+
+    def _dropped_warning(self) -> logging.LogRecord:
+        warning = logging.LogRecord(
+            __name__, logging.WARNING, __file__, 0,
+            "표준 출력 큐가 가득 차 로그 %d건을 버렸습니다", (self.dropped,), None,
+        )
+        # 지금 요청의 식별자가 붙지 않게 빈 context에서 JSON으로 바꾼다.
+        return contextvars.Context().run(self.prepare, warning)
+
+
+class _StdoutWriter:
+    """작업 스레드에서 JSON 한 줄을 표준 출력(fd 1)에 바로 쓴다.
+
+    출력이 막혀 작업 스레드가 쓰기 중에 멈춰 있어도 종료가 기다리지 않게 하려고 두 가지를 피한다.
+    - sys.stdout을 거치지 않는다. 막힌 쓰기가 버퍼 잠금을 쥔 채 남으면 인터프리터 종료의 stdout flush가 멈춘다.
+    - logging.Handler가 아니다. 종료 때 logging.shutdown이 핸들러 잠금을 잡으려다 멈추지 않는다.
+    """
+
+    def handle(self, record: logging.LogRecord) -> None:
+        data = (record.getMessage() + "\n").encode()
+        try:
+            while data:
+                data = data[os.write(_STDOUT_FD, data):]
+        except OSError:
+            pass  # 표준 출력이 닫혔으면 쓸 곳이 없다. 작업 스레드가 죽지 않게 삼킨다.
+
+
+_listener: logging.handlers.QueueListener | None = None
+
+
+def flush_logs(timeout: float = LOG_FLUSH_TIMEOUT_SECONDS) -> None:
+    """큐에 남은 로그를 내보낸다. 출력이 막혀 있으면 timeout 뒤 포기한다."""
+    if _listener is None:
+        return
+    waiter = threading.Thread(target=_listener.queue.join, daemon=True)
+    waiter.start()
+    waiter.join(timeout)
+
+
+atexit.register(flush_logs)
+
+
 def configure_json_logging(level: int = logging.INFO) -> None:
     """루트 로거를 JSON 포매터 하나만 달린 stdout 핸들러로 바꾼다.
+
+    로그는 큐(DroppingQueueHandler)를 거쳐 작업 스레드가 stdout에 쓴다(KNK-2239).
 
     uvicorn은 자기 로거(`uvicorn`, `uvicorn.access`)에 핸들러를 직접 달고 propagate=False 로 두므로,
     루트만 바꾸면 접근 로그가 평문으로 남는다. 그래서 그 로거들의 핸들러를 떼어 루트로 흘려보낸다.
@@ -125,7 +211,13 @@ def configure_json_logging(level: int = logging.INFO) -> None:
     백엔드 logback ConsoleAppender는 기본이 System.out 이라, 맞추지 않으면 같은 인덱스에서 두 서비스의
     source 필드가 stdout/stderr 로 갈린다.
     """
-    handler = logging.StreamHandler(sys.stdout)
+    global _listener
+    if _listener is not None:
+        _listener.stop()
+    log_queue: queue.Queue = queue.Queue(LOG_QUEUE_SIZE)
+    _listener = logging.handlers.QueueListener(log_queue, _StdoutWriter())
+    _listener.start()
+    handler = DroppingQueueHandler(log_queue)
     handler.setFormatter(JsonLogFormatter())
 
     root = logging.getLogger()
