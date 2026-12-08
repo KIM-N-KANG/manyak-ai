@@ -17,7 +17,7 @@
   예: create-jira-subtasks, planning, prompt-authoring, request-codex-review, readability-audit,
   daily-sentry-report
 - **심링크면 하네스 공용 스킬** — 정본은 `../../../knk-harness/.agents/skills/<이름>`이다.
-  예: create-branch, create-commit, create-pr, karpathy-guidelines, technical-writing
+  예: create-branch, create-commit, create-pr, send-slack-report, technical-writing
 
 하네스 공용 스킬은 복사하지도, 수정하지도 않는다. 복사하면 하네스 개정을 못 따라간다.
 
