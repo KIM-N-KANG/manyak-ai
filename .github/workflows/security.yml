@@ -1,0 +1,88 @@
+name: Security
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz -C "$RUNNER_TEMP" gitleaks
+          rm gitleaks.tar.gz
+
+      - name: Scan commits
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            RANGE="$PR_BASE..$PR_HEAD"
+            CONFIG_COMMIT="$PR_BASE"
+            if ! git cat-file -e "$PR_HEAD^{commit}" 2>/dev/null; then
+              echo "::error::PR head commit ${PR_HEAD} is missing from the checkout"
+              exit 1
+            fi
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            RANGE="$PUSH_BEFORE..$PUSH_AFTER"
+            CONFIG_COMMIT="$PUSH_AFTER"
+          else
+            RANGE="$PUSH_AFTER"
+            CONFIG_COMMIT="$PUSH_AFTER"
+          fi
+          echo "Scan range: $RANGE"
+          CONFIG="$RUNNER_TEMP/gitleaks.toml"
+          IGNORE="$RUNNER_TEMP/gitleaksignore"
+          if git cat-file -e "$CONFIG_COMMIT:.gitleaks.toml" 2>/dev/null; then
+            git show "$CONFIG_COMMIT:.gitleaks.toml" > "$CONFIG"
+          else
+            printf '[extend]\nuseDefault = true\n' > "$CONFIG"
+          fi
+          if git cat-file -e "$CONFIG_COMMIT:.gitleaksignore" 2>/dev/null; then
+            git show "$CONFIG_COMMIT:.gitleaksignore" > "$IGNORE"
+          else
+            : > "$IGNORE"
+          fi
+          if [ "$EVENT" = "pull_request" ]; then
+            for file in .gitleaks.toml .gitleaksignore; do
+              if ! git diff --quiet "$PR_BASE" "$PR_HEAD" -- "$file"; then
+                echo "::warning file=$file::This pull request changes $file. The scan uses the base commit version; changes take effect after they are merged."
+              fi
+            done
+            # Gitleaks also reads .gitleaksignore from the worktree, so restore the trusted base version.
+            if git cat-file -e "$PR_BASE:.gitleaksignore" 2>/dev/null; then
+              git restore --worktree --source="$PR_BASE" -- .gitleaksignore
+            else
+              rm -f .gitleaksignore
+            fi
+          fi
+          "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --no-banner --verbose \
+            --config "$CONFIG" --gitleaks-ignore-path "$IGNORE" --log-opts="$RANGE" .
