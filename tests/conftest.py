@@ -13,6 +13,9 @@ os.environ["SENTRY_DSN"] = ""
 # 트레이스가 실제 Langfuse 프로젝트로 나간다 — 키를 비워 no-op으로 만든다(SENTRY_DSN과 동일 선례).
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
+# 생성 이미지 결과 검수(KNK-2494)는 실제 OpenAI moderation을 부른다. 이미지 생성을 목으로 바꾼
+# 기존 테스트가 실제 공급자로 나가지 않게 기본은 끄고, 검수 테스트만 settings로 켠다.
+os.environ["IMAGE_MODERATION_ENABLED"] = "false"
 
 from types import SimpleNamespace  # noqa: E402
 

@@ -84,6 +84,20 @@ class Settings(BaseSettings):
     # 백엔드가 presigned PUT을 발급하는 S3 호스트만 지정한다. 미설정 시 업로드 거부.
     image_upload_allowed_hosts: list[str] = []
 
+    # 생성 이미지 결과 검수(KNK-2494). 표지·인물·채팅 실시간 이미지를 돌려주기 전에 OpenAI
+    # omni-moderation으로 본다. 걸리거나 검수 호출이 실패·시간 초과하면 이미지를 버린다(fail closed).
+    image_moderation_enabled: bool = True
+    image_moderation_model: str = "omni-moderation-latest"
+    image_moderation_timeout: float = 10.0  # 검수 1건 전체 상한(초). 재시도 없음
+    # 막을 카테고리. 이미지를 판정하지 못하는 카테고리(sexual/minors)는 생성 지시 텍스트로 판정한다.
+    image_moderation_categories: list[str] = [
+        "sexual", "sexual/minors", "violence/graphic",
+        "self-harm", "self-harm/intent", "self-harm/instructions",
+    ]
+    # 카테고리별 점수 기준(JSON 객체). 비우면 OpenAI의 카테고리 판정만 쓰고, 값을 주면 그 점수
+    # 이상도 막는다(판정보다 더 엄격하게만 작동한다). 예: {"sexual": 0.3}
+    image_moderation_score_thresholds: dict[str, float] = {}
+
     # 게시물 검수 이미지(KNK-1359). 백엔드가 준 공개 서빙 URL을 서버가 내려받아 모델에 넣는다.
     # 허용 호스트는 부모 이미지 다운로드와 같은 CDN 목록(`image_parent_allowed_hosts`)을 쓴다.
     # 장당 상한 32MiB는 DeepSeek Vision 가이드의 한도다 — 두 검수 모델 중 작은 값을 따른다.

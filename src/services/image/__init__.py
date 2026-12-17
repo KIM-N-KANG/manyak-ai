@@ -5,6 +5,7 @@
 
 - base.py        — 요청·결과·공급자 중립 예외
 - openai_api.py  — OpenAI Images API 어댑터
+- moderation.py  — 생성 결과 검수(KNK-2494). 모든 생성 결과가 이 파일의 generate_image에서 검수를 지난다
 - __init__.py    — 모델 이름 → 어댑터 분기 (이 파일)
 """
 
@@ -103,6 +104,10 @@ def validate_startup() -> None:
     if not math.isfinite(settings.image_timeout) or settings.image_timeout <= 0:
         raise ImageGenerationError("IMAGE_TIMEOUT은 0보다 큰 유한한 초 단위 숫자여야 합니다.")
 
+    from src.services.image import moderation
+
+    moderation.validate_startup()
+
 
 async def generate_image(
     prompt: str,
@@ -120,6 +125,9 @@ async def generate_image(
     필요한 호출부만 명시한다. 명시한 값은 IMAGE_SIZE와 같은 형식 검사를 거친다 —
     잘못된 값이 공급자까지 갔다가 "거부됨"으로 둔갑하면 코드 실수를 못 알아본다.
     reference가 있으면 해당 부모 이미지를 첨부해 편집하며 SDK 자동 재시도는 하지 않는다.
+
+    결과는 돌려주기 전에 검수한다(KNK-2494). 걸리면 ImageBadRequest(호출부 코드 rejected),
+    검수 호출 실패는 ImageGenerationError(generation_failed), 시간 초과는 ImageTimeout(timeout)이다.
     """
     model = settings.image_model
     adapter = _adapter_for(model)
@@ -140,8 +148,10 @@ async def generate_image(
     )
 
     if adapter == ADAPTER_OPENAI_IMAGE:
-        from src.services.image import openai_api
+        from src.services.image import moderation, openai_api
 
-        return await openai_api.generate(req)
+        result = await openai_api.generate(req)
+        await moderation.moderate_generated_image(result.image_bytes, prompt, purpose=purpose)
+        return result
 
     raise ImageGenerationError(f"어댑터 '{adapter}'를 처리할 코드가 없습니다.")

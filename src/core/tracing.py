@@ -30,14 +30,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _MANUAL_KEYS = frozenset({"provider", "model", "operation", "status", "error.type"})
 _HTTP_KEYS = frozenset({"http.method", "http.request.method", "http.status_code", "http.response.status_code"})
-_NAMES = frozenset({"llm.complete", "llm.stream", "image.generate", "image.download", "image.upload"})
+_NAMES = frozenset({
+    "llm.complete", "llm.stream", "image.generate", "image.download", "image.upload", "image.moderation",
+})
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_.:/-]{1,128}\Z")
 _request_parent: ContextVar[Context | None] = ContextVar("infra_request_parent", default=None)
+
+
+IMAGE_MODERATION_RESULT_METRIC = "image.moderation.results"
+IMAGE_MODERATION_DURATION_METRIC = "image.moderation.duration"
+IMAGE_MODERATION_SCORE_METRIC = "image.moderation.score"
+_SCORE_BUCKETS = (0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99)
 
 
 class _TracingState:
     provider: TracerProvider | None = None
     meter_provider: MeterProvider | None = None
+    # 이미지 검수 지표 계기(KNK-2494). meter_provider가 생긴 뒤 처음 기록할 때 만든다.
+    moderation_instruments: tuple[object, object, object] | None = None
 
 
 _state = _TracingState()
@@ -188,7 +198,11 @@ def _create_meter_provider(endpoint: str) -> MeterProvider:
         AggregationTemporality,
         PeriodicExportingMetricReader,
     )
-    from opentelemetry.sdk.metrics.view import DropAggregation, View
+    from opentelemetry.sdk.metrics.view import (
+        DropAggregation,
+        ExplicitBucketHistogramAggregation,
+        View,
+    )
     from opentelemetry.sdk.resources import Resource
 
     exporter = OTLPMetricExporter(
@@ -216,6 +230,11 @@ def _create_meter_provider(endpoint: str) -> MeterProvider:
                 *[View(instrument_name=name, aggregation=DropAggregation()) for name in (
                     "http.server.request.size", "http.server.response.size",
                 )],
+                # 검수 점수는 0~1이라 기본(밀리초용) 구간 대신 점수 구간으로 모은다.
+                View(
+                    instrument_name=IMAGE_MODERATION_SCORE_METRIC,
+                    aggregation=ExplicitBucketHistogramAggregation(_SCORE_BUCKETS),
+                ),
             ],
         )
     except Exception:  # reader 생성 이후 실패해도 전송 스레드와 exporter를 회수한다.
@@ -327,6 +346,34 @@ def start_span(name: str, attributes: Mapping[str, object]) -> Iterator[None]:
             logger.warning("인프라 스팬 종료 실패(%s)", type(exc).__name__)
 
 
+def record_image_moderation(
+    *, outcome: str, purpose: str, duration_ms: float, scores: Mapping[str, float],
+) -> None:
+    """생성 이미지 검수 1건을 지표로 남긴다(KNK-2494). 지표가 꺼져 있으면 아무것도 하지 않는다.
+
+    결과 건수(outcome별), 검수 지연, 카테고리별 점수(통과 건 포함)만 싣는다 — 기준을 나중에
+    맞출 근거다. 이미지·프롬프트·URL은 받지도 않는다. 기록 실패는 검수 결과를 바꾸지 않는다.
+    """
+    if _state.meter_provider is None:
+        return
+    try:
+        if _state.moderation_instruments is None:
+            meter = _state.meter_provider.get_meter("manyak.infra")
+            _state.moderation_instruments = (
+                meter.create_counter(IMAGE_MODERATION_RESULT_METRIC, unit="1"),
+                meter.create_histogram(IMAGE_MODERATION_DURATION_METRIC, unit="ms"),
+                meter.create_histogram(IMAGE_MODERATION_SCORE_METRIC, unit="1"),
+            )
+        results, duration, score = _state.moderation_instruments
+        attributes = {"outcome": outcome, "purpose": purpose}
+        results.add(1, attributes)  # type: ignore[attr-defined]
+        duration.record(duration_ms, attributes)  # type: ignore[attr-defined]
+        for category, value in scores.items():
+            score.record(value, {**attributes, "category": category})  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001 — 지표 실패가 이미지 응답을 막지 않는다.
+        logger.warning("이미지 검수 지표 기록 실패(%s)", type(exc).__name__)
+
+
 def log_context() -> dict[str, str]:
     """Langfuse가 current여도 저장한 인프라 요청 ID를 사용한다. off면 import 없음."""
     if _state.provider is None or _request_parent.get() is None:
@@ -365,6 +412,7 @@ async def shutdown_tracing() -> None:
     meter_provider = _state.meter_provider
     _state.provider = None
     _state.meter_provider = None
+    _state.moderation_instruments = None
     if provider is not None:
         await bounded_shutdown(provider.shutdown)
     if meter_provider is not None:

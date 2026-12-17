@@ -68,3 +68,23 @@ class ImageRateLimited(ImageGenerationError):
 
 class ImageBadRequest(ImageGenerationError):
     """프롬프트 거부 등 요청 자체의 문제."""
+
+
+# 생성 결과 검수(KNK-2494) 예외. 기존 예외의 하위라 호출부는 지금의 실패 코드
+# (rejected·timeout·generation_failed)로 그대로 돌려준다. 메시지에는 카테고리 이름만 싣는다.
+
+
+class ImageModerationBlocked(ImageBadRequest):
+    """생성 결과가 검수에 걸렸다."""
+
+    def __init__(self, categories: list[str]) -> None:
+        self.categories = categories
+        super().__init__(f"생성 이미지 검수 거부: {', '.join(categories)}")
+
+
+class ImageModerationTimeout(ImageTimeout):
+    """검수 호출 시간 초과. 이미지를 보여 주지 않는다."""
+
+
+class ImageModerationUnavailable(ImageGenerationError):
+    """검수 호출 실패·응답 해석 실패. 이미지를 보여 주지 않는다."""
