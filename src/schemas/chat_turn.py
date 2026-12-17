@@ -5,7 +5,7 @@
 구조다. AI는 턴 사이에 아무것도 보관하지 않으며, 세션 식별자도 두지 않는다.
 
 - 입력: 백엔드 → AI (매 턴) — ChatTurnRequest
-- 출력: AI → 백엔드 (SSE 스트림). AI는 token·character_image·completed·error·ping 5개를 발행하고,
+- 출력: AI → 백엔드 (SSE 스트림). AI는 turn_kind·token·character_image·completed·error·ping 6개를 발행하고,
         started·chatId·turnId는 백엔드가 발행·부착한다(manyak-server 규격과 통일).
 """
 
@@ -228,7 +228,7 @@ class ChatTurnRequest(ChatCommonRequest):
 
 # ── 출력 (AI → 백엔드, SSE 스트림) ──────────────────────────────────────────
 # manyak-server의 SSE 규격(started→token→completed→error)과 통일한다.
-# AI(manyak-ai)가 발행하는 이벤트는 token·character_image·completed·error·ping 5개다.
+# AI(manyak-ai)가 발행하는 이벤트는 turn_kind·token·character_image·completed·error·ping 6개다.
 # started는 백엔드가 SSE 스트림을 열며 자체 발행한다(chatId 신호 — AI 미발행).
 # chatId·turnId도 백엔드가 부착하므로 AI 페이로드에는 넣지 않는다.
 
@@ -236,6 +236,13 @@ EVENT_TOKEN = "token"
 EVENT_CHARACTER_IMAGE = "character_image"
 EVENT_COMPLETED = "completed"
 EVENT_ERROR = "error"
+
+# 이 턴이 이야기인지 위기 안내인지 알린다(KNK-2496). 모든 정상 턴에서 첫 token·character_image보다
+# 먼저 한 번 나간다. 백엔드는 CRISIS_NOTICE면 선택지 호출·이프 차감·이미지 슬롯을 건너뛴다.
+# 최종 값은 completed의 turnKind다 — 모델이 표지를 빠뜨려 보조 판정으로 올린 턴은 둘이 다를 수 있다.
+# 이 이름을 모르는 백엔드는 이벤트를 조용히 넘긴다(ping과 같은 이유, 아래 주석 참조).
+EVENT_TURN_KIND = "turn_kind"
+TurnKind = Literal["STORY", "CRISIS_NOTICE"]
 
 # 이미지용으로 본문·이미지를 기다리는 동안 주기적으로 내보내는 신호다(KNK-750).
 #
@@ -260,6 +267,12 @@ class PingData(BaseModel):
     아무 모양으로 늘어난다.
     """
 
+
+
+class TurnKindData(BaseModel):
+    """event: turn_kind — 턴 종류. 와이어는 `turnKind`. 모르는 값은 백엔드가 STORY로 읽는다."""
+
+    turn_kind: TurnKind = Field(serialization_alias="turnKind")
 
 
 class TokenData(BaseModel):
@@ -302,6 +315,8 @@ class CompletedData(BaseModel):
     character_images: list[CharacterImageData] = Field(
         default_factory=list, serialization_alias="characterImages"
     )
+    # 턴 종류 최종 판정(KNK-2496). 새로 더한 필드라 모르는 백엔드는 무시한다(ignoreUnknown).
+    turn_kind: TurnKind = Field(default="STORY", serialization_alias="turnKind")
     # 로깅 메타(KNK-243). completed 이벤트에만 실리며 엔드포인트가 항상 채운다.
     meta: ChatResponseMeta | None = None
     # 판정 메타 3필드(targetMainEvent·occurredMainEventName·endingName)는 판정 제거(KNK-1626)와

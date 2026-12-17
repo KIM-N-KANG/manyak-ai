@@ -13,6 +13,18 @@ from src.services.chat_llm import render_chat_images
 from src.services.image.generate_child import ChildImageResult
 
 
+async def _story_child(*args, **kwargs):
+    """이야기 턴의 turn_kind(KNK-2496)를 확인하고 떼어 낸 이벤트만 넘긴다."""
+    content_started = False
+    async with aclosing(service.stream_with_child_image(*args, **kwargs)) as stream:
+        async for event in stream:
+            if event["event"] == "turn_kind":
+                assert event["turn_kind"] == "STORY" and not content_started
+                continue
+            content_started = content_started or event["event"] in ("token", "character_image")
+            yield event
+
+
 def image(name: str, suffix: str = "기본") -> CharacterImageMapping:
     return CharacterImageMapping(name=name, image_name=f"{name}_{suffix}", image_url=f"https://cdn.manyak.app/{name}_{suffix}.webp")
 
@@ -44,7 +56,7 @@ def uploaded(monkeypatch):
 
 
 async def run(req: ChatTurnRequest, text: str) -> list[dict]:
-    return [event async for event in service.stream_with_child_image(events(text), req, deadline=time.monotonic() + 5)]
+    return [event async for event in _story_child(events(text), req, deadline=time.monotonic() + 5)]
 
 
 @pytest.mark.parametrize("allowed_hosts", [[], ["other.s3.amazonaws.com"]])
@@ -56,7 +68,7 @@ async def test_invalid_upload_target_skips_generation_and_keeps_parent(monkeypat
     monkeypatch.setattr(service, "generate_child_image", generate)
     monkeypatch.setattr(service, "upload_child_image", upload)
     observation = service.ChildImageObservation()
-    result = [event async for event in service.stream_with_child_image(
+    result = [event async for event in _story_child(
         events("라떼: 안녕."), request_data, deadline=time.monotonic() + 5, observation=observation,
     )]
     generate.assert_not_awaited()
@@ -136,7 +148,7 @@ async def test_real_upload_result_reaches_chat_completion(monkeypatch, request_d
 async def test_unexpected_image_error_keeps_parent_and_completes(monkeypatch, request_data, exception) -> None:
     monkeypatch.setattr(service, "generate_child_image", AsyncMock(side_effect=exception("private-error-detail")))
     observation = service.ChildImageObservation()
-    result = [event async for event in service.stream_with_child_image(
+    result = [event async for event in _story_child(
         events("라떼: 안녕.\n모카: 반가워."), request_data,
         deadline=time.monotonic()+5, observation=observation,
     )]
@@ -169,7 +181,7 @@ async def test_text_failure_does_not_generate(monkeypatch, request_data) -> None
         yield {"event": "error", "code": "LLM_ERROR", "message": "실패"}
     generate = AsyncMock()
     monkeypatch.setattr(service, "generate_child_image", generate)
-    result = [e async for e in service.stream_with_child_image(failed(), request_data, deadline=time.monotonic()+5)]
+    result = [e async for e in _story_child(failed(), request_data, deadline=time.monotonic()+5)]
     assert result == [{"event": "error", "code": "LLM_ERROR", "message": "실패"}]
     generate.assert_not_awaited()
 
@@ -177,7 +189,7 @@ async def test_text_failure_does_not_generate(monkeypatch, request_data) -> None
 async def test_expired_deadline_returns_error_without_generation(monkeypatch, request_data) -> None:
     generate = AsyncMock()
     monkeypatch.setattr(service, "generate_child_image", generate)
-    result = [e async for e in service.stream_with_child_image(events("라떼: 안녕."), request_data, deadline=0)]
+    result = [e async for e in _story_child(events("라떼: 안녕."), request_data, deadline=0)]
     generate.assert_not_awaited()
     assert result == [{"event": "error", "code": "LLM_ERROR", "message": "채팅 응답 대기 시간이 초과됐습니다."}]
 
@@ -191,7 +203,7 @@ async def test_timeout_cancels_generation(monkeypatch, request_data) -> None:
             cancelled.set()
     monkeypatch.setattr(service, "generate_child_image", slow)
     monkeypatch.setattr(service, "_IMAGE_BUDGET_SECONDS", 0.02)
-    result = [e async for e in service.stream_with_child_image(events("라떼: 안녕."), request_data, deadline=time.monotonic()+5)]
+    result = [e async for e in _story_child(events("라떼: 안녕."), request_data, deadline=time.monotonic()+5)]
     assert cancelled.is_set()
     assert result[0]["image_name"] == "라떼_기본"
     assert result[-1]["event"] == "completed"
@@ -206,7 +218,7 @@ async def test_close_during_image_ping_cancels_work(monkeypatch, request_data) -
             cancelled.set()
     monkeypatch.setattr(service, "generate_child_image", slow)
     monkeypatch.setattr(service, "_PING_INTERVAL_SECONDS", 0.01)
-    async with aclosing(service.stream_with_child_image(events("라떼: 안녕."), request_data, deadline=time.monotonic()+5)) as stream:
+    async with aclosing(_story_child(events("라떼: 안녕."), request_data, deadline=time.monotonic()+5)) as stream:
         assert (await anext(stream))["event"] == "ping"
     assert cancelled.is_set()
 
@@ -220,7 +232,7 @@ async def test_close_during_text_ping_closes_source(monkeypatch, request_data) -
         finally:
             closed.set()
     monkeypatch.setattr(service, "_PING_INTERVAL_SECONDS", 0.01)
-    async with aclosing(service.stream_with_child_image(slow(), request_data, deadline=time.monotonic()+5)) as stream:
+    async with aclosing(_story_child(slow(), request_data, deadline=time.monotonic()+5)) as stream:
         assert (await anext(stream))["event"] == "ping"
     assert closed.is_set()
 
@@ -290,7 +302,7 @@ async def test_body_timeout_closes_source(monkeypatch, request_data) -> None:
             yield {}
         finally:
             closed.set()
-    result = [e async for e in service.stream_with_child_image(
+    result = [e async for e in _story_child(
         slow(), request_data, deadline=time.monotonic()+0.01,
     )]
     assert closed.is_set()
@@ -307,7 +319,7 @@ async def test_on_time_image_survives_delayed_delivery(monkeypatch, request_data
         return ChildImageResult("라떼", "라떼_실시간_test", "valid-data")
     monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(service, "generate_child_image", generate)
-    async with aclosing(service.stream_with_child_image(
+    async with aclosing(_story_child(
         events("*문이 열린다.*\n라떼: 안녕."), request_data, deadline=205.0,
     )) as stream:
         assert (await anext(stream))["event"] == "token"
@@ -323,7 +335,7 @@ async def test_on_time_image_survives_delayed_delivery(monkeypatch, request_data
 @pytest.mark.parametrize("text,reason", [("행인: 안녕.", "no_parent"), ("*조용하다.*", "no_parent")])
 async def test_observation_when_no_parent(request_data, text, reason) -> None:
     observation = service.ChildImageObservation()
-    result = [e async for e in service.stream_with_child_image(
+    result = [e async for e in _story_child(
         events(text), request_data, deadline=time.monotonic()+5, observation=observation,
     )]
     assert result[-1]["event"] == "completed"
@@ -337,7 +349,7 @@ async def test_observation_for_outer_timeout(monkeypatch, request_data) -> None:
     monkeypatch.setattr(service, "generate_child_image", slow)
     monkeypatch.setattr(service, "_IMAGE_BUDGET_SECONDS", 0.01)
     observation = service.ChildImageObservation()
-    result = [e async for e in service.stream_with_child_image(
+    result = [e async for e in _story_child(
         events("라떼: 안녕."), request_data, deadline=time.monotonic()+5, observation=observation,
     )]
     assert result[-1]["event"] == "completed"
@@ -351,7 +363,7 @@ async def test_observation_for_cancelled_generation(monkeypatch, request_data) -
     monkeypatch.setattr(service, "generate_child_image", slow)
     monkeypatch.setattr(service, "_PING_INTERVAL_SECONDS", 0.01)
     observation = service.ChildImageObservation()
-    async with aclosing(service.stream_with_child_image(
+    async with aclosing(_story_child(
         events("라떼: 안녕."), request_data, deadline=time.monotonic()+5, observation=observation,
     )) as stream:
         assert (await anext(stream))["event"] == "ping"
@@ -364,7 +376,7 @@ async def test_observation_when_body_fails(request_data, expired) -> None:
     async def failed():
         yield {"event": "error", "code": "LLM_ERROR", "message": "private error"}
     observation = service.ChildImageObservation()
-    result = [e async for e in service.stream_with_child_image(
+    result = [e async for e in _story_child(
         failed(), request_data, deadline=0 if expired else time.monotonic()+5, observation=observation,
     )]
     assert result[-1]["event"] == "error"
@@ -388,7 +400,7 @@ async def test_user_cancellation_stays_cancelled_after_deadline(monkeypatch, req
     monkeypatch.setattr(service, "generate_child_image", slow)
     monkeypatch.setattr(service, "_PING_INTERVAL_SECONDS", 0.01)
     observation = service.ChildImageObservation()
-    async with aclosing(service.stream_with_child_image(
+    async with aclosing(_story_child(
         events("라떼: 안녕."), request_data, deadline=205.0, observation=observation,
     )) as stream:
         assert (await anext(stream))["event"] == "ping"
@@ -420,7 +432,7 @@ async def test_waits_for_image_before_scene_then_streams_in_order(monkeypatch, r
         )))
     text = "*문이 열리고 조용한 방 안으로 들어선다.*\n라떼: 어서 와. 여기 앉아서 이야기해.\n*바람이 창문을 두드린다.*"
     received = []
-    async with aclosing(service.stream_with_child_image(
+    async with aclosing(_story_child(
         events(text), request_data, deadline=time.monotonic()+5,
     )) as stream:
         # 본문은 이미 완성됐지만 이미지 대기 중에는 첫 장면도 보내면 안 된다.
@@ -463,7 +475,7 @@ async def test_image_timeout_leaves_time_for_parent_and_text(monkeypatch, reques
             cancelled.set()
     monkeypatch.setattr(service, "generate_child_image", generate)
     deadline = time.monotonic() + 2.0
-    result = [e async for e in service.stream_with_child_image(
+    result = [e async for e in _story_child(
         events("*문이 열린다.*\n라떼: 반가워."), request_data, deadline=deadline,
     )]
     assert cancelled.is_set()
@@ -493,9 +505,31 @@ async def test_disconnect_during_replay_stops_delivery(monkeypatch, request_data
     monkeypatch.setattr(service, "generate_child_image", AsyncMock(return_value=ChildImageResult(
         "라떼", "라떼_실시간_test", "data",
     )))
-    async with aclosing(service.stream_with_child_image(
+    async with aclosing(_story_child(
         events("*긴 장면이 이어진다.*\n라떼: 안녕."), request_data, deadline=time.monotonic()+5,
     )) as stream:
         assert (await anext(stream))["event"] == "token"
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
+
+
+async def test_crisis_notice_turn_skips_image_and_sends_kind_first(monkeypatch, request_data):
+    # KNK-2496: 위기 안내 턴은 장면이 아니므로 실시간 이미지를 만들지 않는다.
+    generate = AsyncMock()
+    monkeypatch.setattr(service, "generate_child_image", generate)
+    notice = "라떼: 이 줄이 있어도 이미지를 만들지 않는다."
+
+    async def crisis():
+        yield {"event": "completed", "ai_output": notice, "character_images": [], "model": "t",
+               "provider": "openai", "turn_kind": "CRISIS_NOTICE"}
+
+    observation = service.ChildImageObservation()
+    result = [e async for e in service.stream_with_child_image(
+        crisis(), request_data, deadline=time.monotonic() + 5, observation=observation,
+    )]
+    generate.assert_not_awaited()
+    assert result[0] == {"event": "turn_kind", "turn_kind": "CRISIS_NOTICE"}
+    assert result[-1]["turn_kind"] == "CRISIS_NOTICE"
+    assert (observation.status, observation.reason) == ("skipped", "crisis_notice")
+    assert [e for e in result if e["event"] == "character_image"] == []
+    assert result[-1]["character_images"] == []

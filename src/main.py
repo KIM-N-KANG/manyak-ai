@@ -14,6 +14,7 @@ from src.core.middleware import RequestContextMiddleware
 from src.core.sentry import init_sentry
 from src.core.tracing import bounded_shutdown, instrument_app, shutdown_tracing
 from src.services.chat_compact import CompactFailed
+from src.services.chat_crisis import mask_crisis_markers
 from src.services.image import validate_startup as validate_image_startup
 from src.services.llm import validate_startup
 
@@ -28,7 +29,8 @@ from src.services.llm import validate_startup
 configure_json_logging(level=logging.INFO)
 
 init_sentry()  # 앱 생성 전에 Sentry를 켠다(DSN 미설정 시 no-op).
-init_langfuse()  # Langfuse도 앱 생성 전에 켠다(키 미설정·JP·prod 미충족 시 no-op) — KNK-624·652.
+init_langfuse(mask=mask_crisis_markers)  # Langfuse도 앱 생성 전에 켠다(키 미설정·JP·prod 미충족 시 no-op) — KNK-624·652.
+# 관측 기록에서 위기 안내 표지를 지운다 — 채팅 공급자 원문이 게이트를 지나기 전에 기록되기 때문이다(KNK-2496).
 # 선택된 모델(STORYLINES_MODEL·STORY_COMPILE_MODEL·본문 라우팅·CHAT_CHOICE_MODEL)이
 # 등록부에 있고, 공급자 키가 채워졌고, 담당 어댑터가 그 설정을 표현할 수 있는지 기동에서 확인한다(KNK-670·671).
 # 여기서 막히면 배포가 실패하고 AI 서버가 내려간다(배포는 기존 컨테이너를 교체한다 —

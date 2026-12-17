@@ -1,3 +1,4 @@
+from contextlib import aclosing
 from uuid import UUID
 
 import pytest
@@ -7,6 +8,24 @@ from tests.conftest import FakeStream
 from src.schemas.chat_turn import CharacterImageMapping
 from src.services import chat_llm
 from src.services.chat_llm import _strip_speaker_bold, stream_chat_turn
+
+
+async def _story_turn(*args, **kwargs):
+    """이야기 턴의 turn_kind(KNK-2496)를 확인하고 떼어 낸 이벤트만 넘긴다.
+
+    turn_kind는 STORY로 많아야 한 번, 첫 token·character_image보다 먼저 와야 한다.
+    """
+    kinds = 0
+    content_started = False
+    async with aclosing(stream_chat_turn(*args, **kwargs)) as events:
+        async for event in events:
+            if event["event"] == "turn_kind":
+                assert event["turn_kind"] == "STORY" and not content_started
+                kinds += 1
+                continue
+            content_started = content_started or event["event"] in ("token", "character_image")
+            yield event
+    assert kinds <= 1
 
 
 # ── 화자 볼드 라벨 정규화(KNK-194) — 동기 ────────────────────────────────────
@@ -72,7 +91,7 @@ def mock_stream(install_llm_sdk):
 async def test_stream_streams_all_tokens(mock_stream) -> None:
     # 본문은 마커 처리 없이 받은 델타를 그대로 흘린다. 선택지는 이 호출이 만들지 않는다.
     mock_stream(["*지문*\n레이: 말한다.\n", "이어지는 본문."])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
 
     tokens = "".join(e["text"] for e in events if e["event"] == "token")
     completed = next(e for e in events if e["event"] == "completed")
@@ -86,7 +105,7 @@ async def test_stream_streams_all_tokens(mock_stream) -> None:
 async def test_stream_skips_empty_choices_chunk(mock_stream) -> None:
     # choices가 빈 청크(메타/필터)가 섞여도 IndexError 없이 건너뛰고 본문만 흘린다.
     mock_stream([None, "본문 ", None, "이어짐"])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     tokens = "".join(e["text"] for e in events if e["event"] == "token")
     completed = next(e for e in events if e["event"] == "completed")
     assert tokens == "본문 이어짐"
@@ -96,7 +115,7 @@ async def test_stream_skips_empty_choices_chunk(mock_stream) -> None:
 async def test_stream_strips_speaker_bold_in_completed(mock_stream) -> None:
     # 화자 라벨 볼드는 completed의 ai_output에서 제거된다(저장·표시값 정규화).
     mock_stream(["*등불이 흔들린다.*\n**설하:** 늦었군요."])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     completed = next(e for e in events if e["event"] == "completed")
     assert "**" not in completed["ai_output"]
     assert "설하: 늦었군요." in completed["ai_output"]
@@ -105,7 +124,7 @@ async def test_stream_strips_speaker_bold_in_completed(mock_stream) -> None:
 async def test_stream_strips_speaker_bold_in_tokens_too(mock_stream) -> None:
     # 실시간 token에서도 볼드를 떼 저장 본문과 같은 글자가 화면에 나간다(KNK-1005).
     mock_stream(["*등불이 흔들린다.*\n**설하:** 늦었군요.\n**장천**: 거래합시다."])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     tokens = "".join(e["text"] for e in events if e["event"] == "token")
     completed = next(e for e in events if e["event"] == "completed")
     assert tokens == "*등불이 흔들린다.*\n설하: 늦었군요.\n장천: 거래합시다."
@@ -143,7 +162,7 @@ async def test_stream_emits_image_before_first_label_per_character_across_chunk_
 
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     completed = next(event for event in events if event["event"] == "completed")
 
@@ -191,7 +210,7 @@ async def test_three_dialogues_emit_one_image_and_storage_marker(
     visible = f"{labels[0]}: 하나.\n{labels[1]}: 둘.\n{labels[2]}: 셋."
     mock_stream([text[i:i + chunk_size] for i in range(0, len(text), chunk_size)])
 
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert events[0]["event"] == "character_image"
@@ -213,7 +232,7 @@ async def test_images_reset_each_turn_and_follow_only_current_speakers(mock_stre
         ("레이: 여섯.", ["레이"]),
     ]:
         mock_stream(list(text))
-        events = [event async for event in stream_chat_turn([], character_images=images)]
+        events = [event async for event in _story_turn([], character_images=images)]
         completed = next(event for event in events if event["event"] == "completed")
 
         assert _image_names(events) == expected_names
@@ -236,7 +255,7 @@ async def test_image_name_from_request_is_carried_in_event_and_completed(mock_st
         )
     ]
     mock_stream(["세린: 왔어."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     image_event = next(event for event in events if event["event"] == "character_image")
@@ -251,7 +270,7 @@ async def test_stream_image_event_precedes_the_label_token(mock_stream) -> None:
     mock_stream(["*지문*\n세린: 왔어."])
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     kinds = [e["event"] for e in events]
     assert kinds == ["token", "character_image", "token", "completed"]
@@ -264,7 +283,7 @@ async def test_bold_label_still_triggers_image_and_is_normalized(mock_stream) ->
     mock_stream(["**세린:** 기다렸어?\n**레이**:   늦었네.\n**미라:** 안녕."])
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     completed = next(event for event in events if event["event"] == "completed")
 
@@ -288,7 +307,7 @@ async def test_label_must_match_a_registered_name_exactly(mock_stream) -> None:
     )
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     completed = next(event for event in events if event["event"] == "completed")
 
@@ -308,7 +327,7 @@ async def test_longer_registered_name_wins_over_its_prefix(mock_stream) -> None:
         CharacterImageMapping(name="세린아", image_url="https://cdn.example.com/serina.webp"),
     ]
     mock_stream(["세린아: 여기야.\n세린: 응."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == ["세린아", "세린"]
@@ -332,7 +351,7 @@ async def test_surname_stripped_alias_triggers_image(mock_stream) -> None:
     # 등록 `지한결`, 본문 `한결:` — 이벤트·마커가 붙고 이벤트의 name은 정식 이름이다.
     images = [CharacterImageMapping(name="지한결", image_url="https://cdn.example.com/jhg.webp")]
     mock_stream(["한결: 왜 이제 와?\n지한결: 늦었네."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == ["지한결"]
@@ -348,7 +367,7 @@ async def test_full_name_pieces_trigger_image(mock_stream) -> None:
         CharacterImageMapping(name="카시안 발데르크", image_url="https://cdn.example.com/kasian.webp")
     ]
     mock_stream(["카시안: 물러서.\n발데르크: 명령이다."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == ["카시안 발데르크"]
@@ -365,7 +384,7 @@ async def test_shared_alias_is_dropped_but_full_names_still_work(mock_stream) ->
         CharacterImageMapping(name="오한결", image_url="https://cdn.example.com/ohg.webp"),
     ]
     mock_stream(["한결: 누구게.\n지한결: 나야.\n오한결: 나도."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == ["지한결", "오한결"]
@@ -383,7 +402,7 @@ async def test_registered_name_beats_another_characters_alias(mock_stream) -> No
         CharacterImageMapping(name="지한결", image_url="https://cdn.example.com/jhg.webp"),
     ]
     mock_stream(["한결: 나야."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == ["한결"]
@@ -394,7 +413,7 @@ async def test_alias_label_split_across_deltas(mock_stream) -> None:
     # 별칭 라벨이 델타 경계에서 쪼개져 와도 스트리밍 버퍼링이 잡는다.
     images = [CharacterImageMapping(name="지한결", image_url="https://cdn.example.com/jhg.webp")]
     mock_stream(["*지문*\n한", "결:", " 응."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
 
     # 이미지 이벤트는 라벨 글자(`한결:`)가 담긴 token보다 먼저 나간다.
     image_at = next(i for i, e in enumerate(events) if e["event"] == "character_image")
@@ -417,7 +436,7 @@ async def test_thirty_char_name_is_recognized_plain_and_bold(
     ]
     text = f"{first_label.format(name=long_name)} 늦었어.\n**{long_name}:** 다시."
     mock_stream(list(text))
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _visible(events) == f"{long_name}: 늦었어.\n{long_name}: 다시."
@@ -440,7 +459,7 @@ async def test_deep_indent_does_not_count_toward_the_buffer_limit(mock_stream) -
     long_name = "가" * 30
     images = [CharacterImageMapping(name=long_name, image_url="https://cdn.example.com/long.webp")]
     mock_stream([f"x\n{' ' * 11}{long_name}: 안녕."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     completed = next(event for event in events if event["event"] == "completed")
 
     assert _image_names(events) == [long_name]
@@ -454,7 +473,7 @@ async def test_excess_inner_whitespace_is_not_a_label_on_either_side(mock_stream
     mock_stream([raw])
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     completed = next(event for event in events if event["event"] == "completed")
 
@@ -472,7 +491,7 @@ async def test_indented_label_is_detected_and_indent_stays_on_dialogue_line(mock
     mock_stream(["*문이 열린다.*\n  세린: 들어와."])
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
     completed = next(event for event in events if event["event"] == "completed")
     assert _image_names(events) == ["세린"]
@@ -485,7 +504,7 @@ async def test_indented_label_is_detected_and_indent_stays_on_dialogue_line(mock
 async def test_empty_mapping_name_never_matches(mock_stream) -> None:
     images = [CharacterImageMapping(name="", image_url="https://cdn.example.com/empty.webp")]
     mock_stream([": 콜론으로 시작하는 줄\n세린: 안녕."])
-    events = [event async for event in stream_chat_turn([], character_images=images)]
+    events = [event async for event in _story_turn([], character_images=images)]
     assert _image_names(events) == []
     assert _visible(events) == ": 콜론으로 시작하는 줄\n세린: 안녕."
 
@@ -525,7 +544,7 @@ async def test_stream_flushes_pending_line_head_before_error_and_keeps_sent_imag
     install_llm_sdk(_create)
     events = [
         event
-        async for event in stream_chat_turn([], character_images=_character_images())
+        async for event in _story_turn([], character_images=_character_images())
     ]
 
     assert [event["event"] for event in events] == [
@@ -590,7 +609,7 @@ async def test_stream_captures_model_and_usage(install_llm_sdk) -> None:
 
     install_llm_sdk(_create)
 
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     completed = next(e for e in events if e["event"] == "completed")
     assert completed["model"] == "deepseek-flash"
     assert completed["input_tokens"] == 11
@@ -605,7 +624,7 @@ async def test_stream_captures_model_and_usage(install_llm_sdk) -> None:
 # 못 잡으므로(변이 `input_tokens or 0`이 통과했다), 없는 경우를 따로 태운다.
 async def test_stream_keeps_missing_usage_as_null(mock_stream) -> None:
     mock_stream(["usage 청크가 없는 응답"])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     completed = next(e for e in events if e["event"] == "completed")
 
     assert completed["input_tokens"] is None
@@ -630,7 +649,7 @@ async def test_stream_keeps_usage_without_token_fields_as_null(install_llm_sdk) 
 
     install_llm_sdk(_create)
 
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     completed = next(e for e in events if e["event"] == "completed")
     assert completed["input_tokens"] is None
     assert completed["output_tokens"] is None
@@ -653,7 +672,7 @@ async def test_consumer_early_exit_closes_underlying_stream(install_llm_sdk) -> 
 
     install_llm_sdk(_create)
 
-    turn = stream_chat_turn([])
+    turn = _story_turn([])
     async for _event in turn:
         break  # 첫 조각만 받고 떠난다
     await turn.aclose()  # 연결이 끊겨 제너레이터가 회수되는 시점
@@ -667,7 +686,7 @@ async def test_stream_success_does_not_capture(mock_stream, monkeypatch) -> None
     calls: list = []
     monkeypatch.setattr(chat_llm, "capture_ai_exception", lambda *a, **k: calls.append(1))
     mock_stream(["*지문*\n레이: 안녕."])
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     assert any(e["event"] == "completed" for e in events)
     assert calls == []  # 성공 경로 — 미호출
 
@@ -686,13 +705,13 @@ async def test_stream_error_captures(monkeypatch, install_llm_sdk) -> None:
     calls: list = []
     monkeypatch.setattr(chat_llm, "capture_ai_exception", lambda *a, **k: calls.append(k))
 
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     err_event = next(e for e in events if e["event"] == "error")
     assert err_event["code"] == "LLM_ERROR"
     assert "boom" not in err_event["message"]  # provider 원문(str(e)) 미노출 — AN-4-10
     assert len(calls) == 1
     assert calls[0]["feature"] == "chat_response"
-    assert calls[0]["prompt_versions"] == {"CHAT": 3}
+    assert calls[0]["prompt_versions"] == {"CHAT": 4}
     # AN-4-8 컨텍스트 — 실패 캡처에 재호출 횟수·소요 시간이 실린다(KNK-529)
     assert calls[0]["retry_count"] == 0
     assert isinstance(calls[0]["latency_ms"], int) and calls[0]["latency_ms"] >= 0
@@ -716,7 +735,7 @@ async def test_stream_error_after_tokens_still_yields_error_event(
 
     install_llm_sdk(_create)
 
-    events = [e async for e in stream_chat_turn([])]
+    events = [e async for e in _story_turn([])]
     names = [e["event"] for e in events]
 
     assert names == ["token", "error"]  # 흘린 토큰 뒤에 error로 닫는다
@@ -742,7 +761,7 @@ async def test_stream_cancellation_is_not_reported_as_error(monkeypatch, install
 
     events: list = []
     with pytest.raises(asyncio.CancelledError):
-        async for e in stream_chat_turn([]):
+        async for e in _story_turn([]):
             events.append(e)
 
     assert [e["event"] for e in events] == ["token"]  # 토큰까지만, error 없음
@@ -761,7 +780,7 @@ async def test_stream_call_contract(install_llm_sdk) -> None:
 
     install_llm_sdk(_create)
     msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
-    _ = [e async for e in stream_chat_turn(msgs)]
+    _ = [e async for e in _story_turn(msgs)]
 
     assert captured["model"] == "gpt-6-luna"
     assert captured["messages"] is msgs  # 조립한 messages를 가공 없이 그대로 넘긴다
@@ -787,7 +806,7 @@ async def test_chat_reasoning_effort_reaches_the_request(install_llm_sdk, monkey
     install_llm_sdk(_create)
     monkeypatch.setenv("CHAT_MODEL", "deepseek-flash")
     monkeypatch.setenv("CHAT_REASONING_EFFORT", "high")
-    _ = [e async for e in stream_chat_turn([{"role": "user", "content": "U"}])]
+    _ = [e async for e in _story_turn([{"role": "user", "content": "U"}])]
 
     assert captured["reasoning_effort"] == "low"
     assert "extra_body" not in captured  # 추론 끄기 문법이 함께 나가지 않는다
@@ -802,7 +821,7 @@ async def test_provider_follows_the_selected_model(install_llm_sdk) -> None:
 
     install_llm_sdk(_create)
 
-    events = [e async for e in stream_chat_turn([], user_id=UUID("3f2504e0-4f89-41d3-9a0c-0305e82c330a"), model_tier="AURORA")]
+    events = [e async for e in _story_turn([], user_id=UUID("3f2504e0-4f89-41d3-9a0c-0305e82c330a"), model_tier="AURORA")]
     completed = next(e for e in events if e["event"] == "completed")
 
     assert completed["provider"] == "openai"
@@ -823,7 +842,7 @@ async def test_failure_capture_provider_follows_the_selected_model(
 
     install_llm_sdk(_create)
 
-    events = [e async for e in stream_chat_turn([], user_id=UUID("3f2504e0-4f89-41d3-9a0c-0305e82c330a"), model_tier="AURORA")]
+    events = [e async for e in _story_turn([], user_id=UUID("3f2504e0-4f89-41d3-9a0c-0305e82c330a"), model_tier="AURORA")]
 
     assert any(e["event"] == "error" for e in events)
     assert calls[0]["provider"] == "openai"
@@ -853,7 +872,7 @@ async def test_provider_is_resolved_before_the_llm_call(monkeypatch, install_llm
     monkeypatch.setattr(chat_llm.llm, "provider_of", _boom)
 
     with pytest.raises(RuntimeError):
-        [e async for e in stream_chat_turn([])]
+        [e async for e in _story_turn([])]
 
     assert calls["n"] == 0  # LLM을 부르기도 전에 막힌다
 
@@ -903,7 +922,7 @@ async def test_planned_chat_models_stream_through_provider_sdk(
     else:
         install_llm_sdk(create)
 
-    events = [event async for event in stream_chat_turn(
+    events = [event async for event in _story_turn(
         messages, user_id=UUID(user_id) if user_id else None, model_tier=tier,
     )]
     completed = next(event for event in events if event["event"] == "completed")
@@ -960,7 +979,7 @@ async def test_concurrent_routes_do_not_change_shared_settings_or_registry(monke
     monkeypatch.setattr(chat_llm.llm, "stream", fake_stream)
 
     async def run(label, user_id, tier):
-        return [event async for event in stream_chat_turn(
+        return [event async for event in _story_turn(
             [{"role": "user", "content": label}], user_id=user_id, model_tier=tier,
         )]
 

@@ -41,9 +41,10 @@ prod일 때만 켠다(docs/reference/ANALYTICS.md §6-7). 미충족이면 기동
 
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from typing import Any
 
 from src.core.config import settings
 from src.core.request_context import get_correlation_ids
@@ -69,8 +70,12 @@ class _LangfuseState:
 _state = _LangfuseState()
 
 
-def init_langfuse() -> None:
+def init_langfuse(*, mask: Callable[..., Any] | None = None) -> None:
     """앱 시작 시 Langfuse를 초기화하고 openai 계측을 건다. 키가 비거나 JP·prod 조건 미충족이면 no-op.
+
+    `mask`는 SDK가 관측 input·output·metadata를 기록하기 직전에 부르는 정제 함수다. 자동 계측과
+    어댑터의 직접 기록이 모두 이 함수를 지난다. 어떤 정제를 할지는 앱 기동부(main.py)가 정한다 —
+    core가 서비스 모듈을 import하지 않게 하려는 것이다.
 
     계측 import(`langfuse.openai`)를 이 함수 안에서만 하는 이유는 모듈 docstring 참조 —
     서버 기동 경로에서만 계측이 실리고 evaluation·scripts에는 실리지 않게 하기 위함이다.
@@ -124,6 +129,7 @@ def init_langfuse() -> None:
             # 환경 구분은 Sentry와 같은 값을 쓴다 — 관측 도구 간 환경 이름이 갈리지 않게 한다.
             environment=settings.sentry_environment,
             release=settings.app_version,
+            mask=mask,
         )
 
         # 스트리밍 이탈 시 OTel detach 실패 ERROR가 Sentry에 잡히는 것을 막는다(위 docstring F1).
