@@ -1,5 +1,6 @@
 """KNK-2495: 공유 대화 검수 API를 실제 공급자 호출 없이 검증한다."""
 
+import asyncio
 import json
 import logging
 from contextlib import contextmanager
@@ -244,6 +245,76 @@ async def test_share_id_is_not_recorded_anywhere(client, complete, recorded_span
     # 원문은 물론 앞자리 일부도 남지 않는다.
     for leaked in (share_id, share_id.split("-")[0], share_id.replace("-", "")):
         assert leaked not in recorded and leaked not in logged
+
+
+@pytest.fixture
+def sentry_captures(monkeypatch):
+    """실제 capture_ai_exception을 가짜 Sentry SDK에 연결해 보낸 예외와 scope(tags, context)를 모은다."""
+    import src.core.sentry as sentry
+
+    captures = []
+
+    @contextmanager
+    def new_scope():
+        scope = {"tags": {}, "contexts": {}, "level": None}
+        captures.append(scope)
+        yield SimpleNamespace(
+            set_tag=lambda key, value: scope["tags"].__setitem__(key, value),
+            set_context=lambda key, value: scope["contexts"].__setitem__(key, value),
+            set_level=lambda level: scope.__setitem__("level", level),
+        )
+
+    monkeypatch.setattr(sentry, "sentry_sdk", SimpleNamespace(
+        new_scope=new_scope, capture_exception=lambda exc: captures[-1].__setitem__("exc", exc),
+    ))
+    return captures
+
+
+def provider_error_quoting(*texts):
+    """공급자 어댑터처럼 원래 오류를 체인으로 달고 메시지에 요청 문장을 보존한 예외를 만든다."""
+    quoted = " / ".join(texts)
+    try:
+        try:
+            raise ValueError(f"upstream said: {quoted}")
+        except ValueError as cause:
+            raise LlmUnavailable(f"provider rejected: {quoted}", provider="openai", model="a") from cause
+    except LlmUnavailable as exc:
+        return exc
+
+
+async def test_sentry_report_drops_provider_message_that_quotes_conversation(client, complete, sentry_captures):
+    """QA 지적 재현: 공급자 오류 메시지에 대화 문장과 shareId가 섞여도 Sentry에는 타입과 오류 코드만 간다."""
+    share_id = str(uuid4())
+    complete.side_effect = [provider_error_quoting(SECRET_LINE, share_id), output(text="not json")]
+    response = await client.post(URL, json={**CONVERSATION, "shareId": share_id})
+    assert response.json()["error_code"] == "MODEL_CALL_FAILED"
+    assert [scope["tags"]["error_code"] for scope in sentry_captures] == ["provider_unavailable", "invalid_ai_response"]
+    for scope in sentry_captures:
+        exc = scope["exc"]
+        chain = [exc.__cause__, exc.__context__]
+        recorded = f"{exc!s} {exc!r} {exc.args} {chain!r} {scope}"
+        for leaked in (SECRET_LINE, share_id, share_id.split("-")[0], "upstream said", "provider rejected"):
+            assert leaked not in recorded
+        assert chain == [None, None] and exc.__traceback__ is None
+        assert scope["tags"]["feature"] == "chat_share_moderation"
+    assert str(sentry_captures[0]["exc"]) == "LlmUnavailable error_code=provider_unavailable"
+
+
+async def test_story_moderation_sentry_report_keeps_original_exception(complete, sentry_captures):
+    """게시물 검수 경로는 종전대로 원래 예외를 보고한다."""
+    from src.core.sentry import FEATURE_STORY_MODERATION
+    from src.services.moderation.chat_share import prepare_chat_share_input
+
+    error = provider_error_quoting("게시물 문장")
+    complete.side_effect = [error, error]
+    inputs, _ = prepare_chat_share_input(deepcopy(CONVERSATION))
+    result = await service._call_models(
+        service._requests([]), inputs, deadline=asyncio.get_running_loop().time() + 5, calls=None,
+        feature=FEATURE_STORY_MODERATION, observation_input={}, observation_output=lambda response: None,
+    )
+    assert result is None
+    assert [scope["exc"] for scope in sentry_captures] == [error, error]
+    assert sentry_captures[0]["tags"]["error_code"] == "provider_unavailable"
 
 
 async def test_langfuse_drops_rejection_reason_that_quotes_conversation(client, complete, recorded_spans):
