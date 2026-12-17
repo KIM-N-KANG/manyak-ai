@@ -14,6 +14,7 @@ from src.core.config import settings
 from src.core.langfuse import observe_model_call
 from src.core.sentry import (
     ERROR_INVALID_AI_RESPONSE, FEATURE_CHAT_SHARE_MODERATION, FEATURE_STORY_MODERATION, capture_ai_exception,
+    classify_error_code,
 )
 from src.services import llm
 from src.services.llm.base import LlmConfigError, LlmError, LlmRequest, Message
@@ -32,6 +33,21 @@ from src.services.moderation.observation import without_media, without_reasons
 from src.services.moderation.response import InvalidModerationResponse, parse_response
 
 logger = logging.getLogger(__name__)
+
+
+class ChatShareModelCallFailed(Exception):
+    """공유 대화 검수 모델 호출 실패를 Sentry에 보고할 때 원래 예외 대신 쓴다(KNK-2495).
+
+    공급자 오류 메시지에는 보낸 대화 문장이 섞일 수 있어 예외 타입 이름과 오류 코드만 담는다.
+    raise하지 않고 만들기만 하므로 __cause__, __context__, traceback(지역 변수 포함)이 붙지 않는다.
+    """
+
+
+def _reportable(exc: BaseException, error_code: str, feature: str) -> BaseException:
+    """Sentry에 보낼 예외. 게시물 검수는 원래 예외를 그대로 보낸다."""
+    if feature != FEATURE_CHAT_SHARE_MODERATION:
+        return exc
+    return ChatShareModelCallFailed(f"{type(exc).__name__} error_code={error_code}")
 
 
 def _requests(messages: list[Message]) -> tuple[LlmRequest, LlmRequest]:
@@ -109,10 +125,11 @@ async def _call_models(
         except (LlmError, LlmConfigError, TimeoutError, InvalidModerationResponse) as exc:
             call.error_type = type(exc).__name__
             logger.warning("검수 모델 호출 실패 model=%s kind=%s", request.model, type(exc).__name__)
+            error_code = (ERROR_INVALID_AI_RESPONSE if isinstance(exc, InvalidModerationResponse)
+                          else classify_error_code(exc))
             capture_ai_exception(
-                exc, feature=feature, provider=llm.provider_of(request.model),
-                model=request.model, retry_count=attempt,
-                error_code=ERROR_INVALID_AI_RESPONSE if isinstance(exc, InvalidModerationResponse) else None,
+                _reportable(exc, error_code, feature), feature=feature, provider=llm.provider_of(request.model),
+                model=request.model, retry_count=attempt, error_code=error_code,
             )
         except BaseException as exc:
             # 취소·예상 밖 오류도 호출 기록만 남기고 원래 예외를 그대로 전파한다.
