@@ -11,8 +11,10 @@ import httpx
 from anyio import CancelScope
 
 from src.schemas.chat_turn import (
-    EVENT_CHARACTER_IMAGE, EVENT_COMPLETED, EVENT_ERROR, EVENT_PING, EVENT_TOKEN, CharacterImageMapping, ChatImageSlot, ChatTurnRequest,
+    EVENT_CHARACTER_IMAGE, EVENT_COMPLETED, EVENT_ERROR, EVENT_PING, EVENT_TOKEN, EVENT_TURN_KIND,
+    CharacterImageMapping, ChatImageSlot, ChatTurnRequest,
 )
+from src.services.chat_crisis import TURN_KIND_CRISIS, TURN_KIND_STORY
 from src.services.chat_image_markers import strip_character_image_syntax
 from src.services.chat_llm import render_chat_images
 from src.services.image.child_input import ChildImageInput, build_child_image_input
@@ -171,13 +173,19 @@ async def stream_with_child_image(
         return
 
     text = strip_character_image_syntax(completed["ai_output"])
-    inputs = build_child_image_input(
+    turn_kind = completed.get("turn_kind", TURN_KIND_STORY)
+    # 위기 안내 턴은 장면이 아니라 이미지를 만들지 않는다(KNK-2496).
+    inputs = None if turn_kind == TURN_KIND_CRISIS else build_child_image_input(
         character_images=req.character_images, history=req.history,
         user_input=req.user_input, ai_output=text,
     )
-    if inputs is None:
+    if turn_kind == TURN_KIND_CRISIS:
+        observation.status, observation.reason = "skipped", "crisis_notice"
+    elif inputs is None:
         observation.status, observation.reason = "skipped", "no_parent"
-    rendered, stored, displayed = render_chat_images(text, req.character_images)
+    rendered, stored, displayed = render_chat_images(
+        text, [] if turn_kind == TURN_KIND_CRISIS else req.character_images,
+    )
     generating = None
     image_deadline = min(work_deadline, time.monotonic() + _IMAGE_BUDGET_SECONDS)
     if inputs is not None and image_deadline > time.monotonic():
@@ -216,6 +224,7 @@ async def stream_with_child_image(
                         for item in req.character_images
                     ]
                     _, stored, displayed = render_chat_images(text, mappings)
+        yield {"event": EVENT_TURN_KIND, "turn_kind": turn_kind}
         async with aclosing(_stream_rendered(rendered, deadline=deadline)) as replay:
             async for event in replay:
                 yield event

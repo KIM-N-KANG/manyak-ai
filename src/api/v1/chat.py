@@ -8,7 +8,7 @@
 `POST /api/v1/chat/choices`: 분리된 선택지 생성(동기 REST). 백엔드가 completed 이후
 같은 재료 + 방금 본문(ai_output)으로 호출한다. 항상 200 + 정확히 3개(폴백 흡수).
 
-AI가 발행하는 SSE 이벤트는 token·character_image·completed·error·ping 5개다. ping은 이미지용
+AI가 발행하는 SSE 이벤트는 turn_kind·token·character_image·completed·error·ping 6개다. ping은 이미지용
 본문·이미지를 기다리는 동안 나가는 신호로, 백엔드의 이벤트 간 상한 시계를 되돌린다(KNK-750 — `EVENT_PING` 주석).
 started·chatId·turnId는 백엔드(manyak-server)가 부착한다. completed의 ai_output·character_images·meta는
 와이어 계약 키(aiOutput·characterImages·camelCase)로 직렬화한다(by_alias=True). completed의 choices는 하위호환 빈 배열 고정 —
@@ -39,12 +39,14 @@ from src.schemas.chat_turn import (
     EVENT_ERROR,
     EVENT_PING,
     EVENT_TOKEN,
+    EVENT_TURN_KIND,
     CharacterImageData,
     ChatTurnRequest,
     CompletedData,
     ErrorData,
     PingData,
     TokenData,
+    TurnKindData,
 )
 from src.schemas.response_meta import ChatResponseMeta, StoryResponseMeta
 from src.services import llm
@@ -202,6 +204,8 @@ async def _event_stream(
                         yield _sse(name, payload)
                     elif name == EVENT_PING:
                         yield _sse(name, PingData().model_dump())
+                    elif name == EVENT_TURN_KIND:
+                        yield _sse(name, TurnKindData(turn_kind=ev["turn_kind"]).model_dump(by_alias=True))
                     elif name == EVENT_COMPLETED:
                         # retry_count는 0 고정 — 본문은 재호출이 없고, 선택지 재호출 횟수는
                         # /chat/choices 응답 meta로 이동했다(NEXT_ACTIONS 버전 키도 함께 이동).
@@ -227,13 +231,22 @@ async def _event_stream(
                             output_token_count=ev.get("output_tokens"),
                             retry_count=0,
                         )
-                        trace.set_metadata(model=meta.model, provider=meta.provider)
+                        # 위기 안내 관측(KNK-2496): 본문 없이 판정과 표지 이상만 남긴다.
+                        turn_kind = ev.get("turn_kind", "STORY")
+                        trace.set_metadata(
+                            model=meta.model,
+                            provider=meta.provider,
+                            turn_kind=turn_kind,
+                            crisis_marker_missing=ev.get("crisis_marker_missing", False),
+                            crisis_stray_markers=ev.get("crisis_stray_markers", 0),
+                        )
                         payload = CompletedData(
                             ai_output=ev["ai_output"],
                             # 하위호환 빈 배열 — 백엔드는 '빈 배열이면 저장하지 않음'(docs/spec/CHAT/BACKEND/4-2-CONTRACT.md).
                             # 프론트·백엔드 전환 완료 후 필드 제거를 검토한다.
                             choices=[],
                             character_images=ev.get("character_images", []),
+                            turn_kind=turn_kind,
                             meta=meta,
                         ).model_dump(by_alias=True)  # aiOutput·camelCase 메타로 직렬화
                         yield _sse(EVENT_COMPLETED, payload)

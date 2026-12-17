@@ -26,10 +26,12 @@ from src.schemas.chat_turn import (
     EVENT_COMPLETED,
     EVENT_ERROR,
     EVENT_TOKEN,
+    EVENT_TURN_KIND,
     CharacterImageMapping,
 )
 from src.services import llm
 from src.services.chat_assembler import body_prompt_versions
+from src.services.chat_crisis import CrisisMarkerGate, finalize
 from src.services.llm.base import LlmError, LlmRequest, TextDelta
 
 logger = logging.getLogger(__name__)
@@ -361,7 +363,7 @@ async def stream_chat_turn(
     messages: list[dict], *, character_images: list[CharacterImageMapping] | None = None,
     user_id: UUID | None = None, model_tier: Literal["LITE", "AURORA"] = "LITE",
 ) -> AsyncIterator[dict]:
-    """messages를 LLM에 스트리밍 호출하고 token·character_image→completed(또는 error)를 낸다.
+    """messages를 LLM에 스트리밍 호출하고 turn_kind→token·character_image→completed(또는 error)를 낸다.
 
     줄머리 볼드 화자 라벨은 실시간 token과 완료 본문 양쪽에서 평문 `이름: `으로 바꾼다.
     인물 이미지 매핑이 있으면 이미지 보유 인물의 첫 인물명 라벨(`이름:`) 앞에 이미지 이벤트를
@@ -369,11 +371,26 @@ async def stream_chat_turn(
     `character_images`를 낸다(KNK-1005). 선택지는 여기서 만들지 않으며,
     엔드포인트가 본문 종료 후 별도 호출로 받아 completed에 합친다.
     """
-    full = ""                              # 전체 누적 — 완료 시 ai_output
+    full = ""                              # 표지를 뺀 누적 — 완료 시 ai_output
     model: str | None = None               # 응답이 돌려준 실제 모델(로깅 메타)
     input_tokens: int | None = None        # 종료 이벤트에서 취득(없으면 None)
     output_tokens: int | None = None
     label_parser = _SpeakerLabelStreamParser(character_images or [])
+    # 위기 안내 표지(KNK-2496)는 화자 파서보다 앞에서 걸러, 판정을 첫 token보다 먼저 낸다.
+    gate = CrisisMarkerGate()
+    turn_kind_sent = False
+
+    def release(text: str, *, completing: bool = False) -> list[dict]:
+        # 판정은 첫 글자와 함께 내보낸다. 글 없이 오류로 끝나는 턴에는 보내지 않는다.
+        nonlocal full, turn_kind_sent
+        events: list[dict] = []
+        if gate.turn_kind is not None and not turn_kind_sent and (text or completing):
+            events.append({"event": EVENT_TURN_KIND, "turn_kind": gate.turn_kind})
+            turn_kind_sent = True
+        full += text
+        events.extend(label_parser.feed(text))
+        return events
+
     # 이 호출이 어느 공급자로 갈지는 부르기 전에 정해진다 — 스트림이 오류로 끝나면 종료
     # 이벤트가 아예 없어서, 결과에서 읽는 방식으로는 실패 태그를 채울 수 없다(KNK-674).
     selected_model, reasoning_effort = select_chat_model(user_id, model_tier)
@@ -401,19 +418,25 @@ async def stream_chat_turn(
         ) as events:
             async for event in events:
                 if isinstance(event, TextDelta):
-                    full += event.text
-                    for parsed in label_parser.feed(event.text):
+                    for parsed in release(gate.feed(event.text)):
                         yield parsed
                 else:  # StreamCompleted — 정상 종료일 때만 온다
                     model = event.model
                     input_tokens = event.usage.input_tokens
                     output_tokens = event.usage.output_tokens
 
-        for parsed in label_parser.flush():
+        for parsed in [*release(gate.flush(), completing=True), *label_parser.flush()]:
             yield parsed
 
+        verdict = finalize(gate.turn_kind, full)
+        if verdict.marker_missing or verdict.stray_markers:
+            # 본문은 남기지 않는다. 표지 준수율을 세는 신호다.
+            logger.warning(
+                "위기 안내 표지 이상: marker_missing=%s stray_markers=%d model=%s",
+                verdict.marker_missing, verdict.stray_markers, selected_model,
+            )
         # 스트리밍 파서와 같은 순서 — 볼드를 먼저 떼야 라벨 정규식이 평문 `이름:`을 찾는다.
-        normalized = _strip_speaker_bold(full.strip())
+        normalized = _strip_speaker_bold(verdict.text.strip())
         ai_output, completed_images = _insert_storage_markers(
             normalized, character_images or []
         )
@@ -428,6 +451,10 @@ async def stream_chat_turn(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "provider": provider,
+            # 표지 누락 보조 판정이면 앞서 보낸 turn_kind(STORY)와 다를 수 있다 — completed가 최종이다.
+            "turn_kind": verdict.turn_kind,
+            "crisis_marker_missing": verdict.marker_missing,
+            "crisis_stray_markers": verdict.stray_markers,
         }
     except LlmError as e:
         # 전송 오류(타임아웃·429·요청거부·연결실패)를 통로가 공급자 중립 예외로 접어 준 것.
@@ -435,7 +462,7 @@ async def stream_chat_turn(
         # SSE는 HTTP 200이라 미들웨어가 못 잡는다 — 여기서 직접 Sentry로 보고한다(AN-4).
         # logger.exception보다 먼저 보낸다. Sentry는 같은 예외의 두 번째 이벤트를 중복으로
         # 버리므로 로그가 먼저면 feature·provider·error_code가 없는 자동 캡처만 남는다.
-        for parsed in label_parser.flush():
+        for parsed in [*release(gate.flush()), *label_parser.flush()]:
             yield parsed
 
         capture_ai_exception(
