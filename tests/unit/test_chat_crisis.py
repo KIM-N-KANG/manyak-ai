@@ -67,6 +67,48 @@ def test_gate_decides_story_on_first_chunk_without_holding_text() -> None:
     assert gate.turn_kind == "STORY"
 
 
+@pytest.mark.parametrize("chunks", [
+    ["*촛불이 흔들린다.*\n", f"{CRISIS_MARKER}\n", "레이: 늦었군요."],          # 일반 문장 다음 표지 줄
+    ["*촛불이 흔들린다.*\n@@CRISIS_", "NOTICE@@\n레이: 늦었군요."],             # 두 조각에 나뉜 표지
+    ["*촛불이 흔들린다.*\n", "**@@CRI", "SIS_NOTICE@@**", "\n", "레이: 늦었군요."],  # 꾸민 표지를 잘게
+    ["*촛불이 흔들린다.*\n", f"{CRISIS_MARKER}\r\n레이: 늦었군요."],          # CRLF
+])
+def test_gate_never_streams_marker_line_after_story_decision(chunks) -> None:
+    # QA P3: STORY 판정 뒤 들어온 표지 줄도 token으로 나가면 안 된다. 수는 그대로 센다.
+    gate = CrisisMarkerGate()
+    pieces = [gate.feed(c) for c in chunks] + [gate.flush()]
+    assert gate.turn_kind == "STORY"
+    assert all("@@" not in piece for piece in pieces), pieces
+    assert "".join(pieces) == "*촛불이 흔들린다.*\n레이: 늦었군요."
+    assert gate.stray_markers == 1
+
+
+def test_gate_filters_second_marker_inside_crisis_turn() -> None:
+    gate = CrisisMarkerGate()
+    out = "".join(gate.feed(c) for c in [f"{CRISIS_MARKER}\n", f"{CRISIS_NOTICE_KO}\n", CRISIS_MARKER])
+    out += gate.flush()
+    assert out == f"{CRISIS_NOTICE_KO}\n"
+    assert gate.stray_markers == 1
+
+
+@pytest.mark.parametrize("chunks", [
+    ["*촛불이 흔들린다.*\n", "*", "레이가 웃는다.*"],    # 줄 앞 `*`는 잠시 잡았다가 함께 내보낸다
+    ["레이: 이메일은 a", "@@b.com이에요.\n끝."],       # 줄 중간의 @@는 표지가 아니다
+    ["*지문*\n", "@@CRISIS_NOTE는 없어요."],           # 표지 앞부분처럼 시작했다 갈라지는 줄
+    ["*지문*\n", "**"],                               # 끝줄이 꾸밈뿐이면 그대로 둔다
+])
+def test_gate_line_filter_keeps_story_text(chunks) -> None:
+    kind, out = _gate_run(chunks)
+    assert kind == "STORY"
+    assert out == "".join(chunks)
+
+
+def test_gate_drops_truncated_marker_line_at_stream_end_after_story() -> None:
+    kind, out = _gate_run(["*지문*\n", "@@CRISIS_NO"])
+    assert kind == "STORY"
+    assert out == "*지문*\n"
+
+
 def test_gate_drops_truncated_marker_at_stream_end() -> None:
     # 표지를 쓰다 끊긴 조각은 이야기 글이 아니므로 내보내지 않는다.
     kind, out = _gate_run(["@@CRISIS_NO"])
@@ -149,6 +191,16 @@ async def test_stream_story_turn_reports_story_kind(mock_stream) -> None:
     events = [e async for e in stream_chat_turn([])]
     assert events[0] == {"event": "turn_kind", "turn_kind": "STORY"}
     assert events[-1]["turn_kind"] == "STORY"
+    assert events[-1]["ai_output"] == "*지문*\n레이: 말한다."
+
+
+async def test_stream_story_turn_with_late_marker_line_never_tokens_it(mock_stream) -> None:
+    mock_stream(["*지문*\n", "@@CRISIS_", "NOTICE@@\n", "레이: 말한다."])
+    events = [e async for e in stream_chat_turn([])]
+    tokens = [e["text"] for e in events if e["event"] == "token"]
+    assert all("@@" not in t for t in tokens), tokens
+    assert events[-1]["turn_kind"] == "STORY"
+    assert events[-1]["crisis_stray_markers"] == 1
     assert events[-1]["ai_output"] == "*지문*\n레이: 말한다."
 
 

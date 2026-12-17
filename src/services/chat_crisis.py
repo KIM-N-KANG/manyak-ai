@@ -12,6 +12,7 @@
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from src.schemas.chat_turn import TurnKind
 
@@ -45,17 +46,35 @@ def _undecorated(text: str) -> str:
     return text.lstrip().lstrip(_DECORATION)
 
 
+def _is_marker_line(line: str) -> bool:
+    return _MARKER_LINE_RE.fullmatch(line.rstrip("\r")) is not None
+
+
+def _may_become_marker_line(partial: str) -> bool:
+    """줄바꿈 전까지 받은 줄 앞부분이 이어지는 조각에 따라 표지 줄이 될 수 있는지."""
+    candidate = partial.rstrip("\r").lstrip(_DECORATION)
+    if not candidate or CRISIS_MARKER.startswith(candidate):
+        return True
+    return candidate.startswith(CRISIS_MARKER) and not candidate[len(CRISIS_MARKER):].strip(_DECORATION)
+
+
 @dataclass
 class CrisisMarkerGate:
-    """스트림 앞머리에서 표지를 판정하고, 판정 뒤의 글만 흘려보낸다.
+    """스트림 앞머리에서 표지를 판정하고, 판정 뒤의 글에서도 표지 줄을 걸러 흘려보낸다.
 
     앞부분이 표지의 앞부분과 같은 동안만 글을 잡아 둔다. 이야기 턴은 첫 글자가 `*`(꾸밈으로
     벗겨짐) 다음 일반 글자나 인물명이라 첫 조각에서 바로 판정이 난다.
+
+    판정 뒤에 표지 줄이 또 오면(첫 줄이 아닌 표지) token으로 내보내지 않고 `stray_markers`로
+    센다. 조각 경계에 걸친 표지를 잡으려고, 줄 앞부분이 표지가 될 수 있는 동안만 그 줄을 잡아 둔다.
     """
 
     turn_kind: TurnKind | None = None
+    stray_markers: int = 0  # 판정 뒤에 걸러 낸 표지 줄 수
     _buffer: str = ""
     _strip_leading: bool = field(default=False, repr=False)
+    _pending_line: str = field(default="", repr=False)  # 아직 표지 줄일 수 있어 잡아 둔 줄 앞부분
+    _line_started: bool = field(default=False, repr=False)  # 지금 줄의 앞부분을 이미 내보냈는지
 
     def feed(self, text: str) -> str:
         """조각을 받아 지금 내보내도 되는 글을 돌려준다. 판정 전이면 빈 문자열."""
@@ -68,12 +87,13 @@ class CrisisMarkerGate:
         if candidate.startswith(CRISIS_MARKER):
             self.turn_kind = TURN_KIND_CRISIS
             self._strip_leading = True
+            self._buffer = ""
             return self._after_marker(candidate[len(CRISIS_MARKER):])
         if CRISIS_MARKER.startswith(candidate):
             return ""  # 아직 표지일 수 있다
         self.turn_kind = TURN_KIND_STORY
         released, self._buffer = self._buffer, ""
-        return released
+        return self._filter_lines(released)
 
     def flush(self) -> str:
         """스트림이 끝났을 때 남은 글을 돌려준다. 끝까지 판정이 안 났으면 이야기 턴이다."""
@@ -83,15 +103,43 @@ class CrisisMarkerGate:
             # 표지를 쓰다 끊긴 조각(`@@CRIS`)은 이야기 글이 아니므로 내보내지 않는다.
             candidate = _undecorated(released)
             return "" if candidate and CRISIS_MARKER.startswith(candidate) else released
-        return ""
+        tail, self._pending_line = self._pending_line, ""
+        if not tail or not _may_become_marker_line(tail):
+            return tail
+        if _is_marker_line(tail):
+            self.stray_markers += 1
+            return ""
+        # 꾸밈·공백뿐인 끝줄은 그대로 두고, 표지를 쓰다 끊긴 끝줄(`@@CRIS`)만 버린다.
+        return tail if not tail.strip(_DECORATION + "\r") else ""
 
     def _after_marker(self, text: str) -> str:
         # 표지 줄의 닫는 꾸밈(`**`)·줄바꿈을 안내문 앞에서 벗긴다.
         if self._strip_leading:
             text = text.lstrip(_DECORATION + "\r\n")
-            if text:
-                self._strip_leading = False
-        return text
+            if not text:
+                return ""
+            self._strip_leading = False
+        return self._filter_lines(text)
+
+    def _filter_lines(self, text: str) -> str:
+        """판정 뒤의 글에서 표지 줄을 빼고 돌려준다. 표지가 될 수 있는 줄 앞부분은 잡아 둔다."""
+        data = self._pending_line + text
+        self._pending_line = ""
+        out: list[str] = []
+        while (newline := data.find("\n")) != -1:
+            line, data = data[:newline], data[newline + 1:]
+            if not self._line_started and _is_marker_line(line):
+                self.stray_markers += 1
+                continue
+            out.append(line + "\n")
+            self._line_started = False
+        if data:
+            if self._line_started or not _may_become_marker_line(data):
+                out.append(data)
+                self._line_started = True
+            else:
+                self._pending_line = data
+        return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -104,9 +152,13 @@ class CrisisVerdict:
     stray_markers: int    # 첫 줄이 아닌 곳에서 지운 표지 줄 수
 
 
-def finalize(turn_kind: TurnKind, text: str) -> CrisisVerdict:
-    """게이트를 지난 완성 본문으로 최종 턴 종류를 정하고 남은 표지 줄을 지운다."""
-    cleaned, stray = _MARKER_LINE_RE.subn("", text)
+def finalize(turn_kind: TurnKind, text: str, *, gate_stray_markers: int = 0) -> CrisisVerdict:
+    """게이트를 지난 완성 본문으로 최종 턴 종류를 정하고 남은 표지 줄을 지운다.
+
+    게이트가 스트림 중에 이미 거른 표지 줄 수(`gate_stray_markers`)를 더해 센다.
+    """
+    cleaned, removed = _MARKER_LINE_RE.subn("", text)
+    stray = removed + gate_stray_markers
     if stray:
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     marker_missing = turn_kind == TURN_KIND_STORY and cleaned.lstrip().startswith(_NOTICE_OPENINGS)
@@ -116,3 +168,37 @@ def finalize(turn_kind: TurnKind, text: str) -> CrisisVerdict:
         marker_missing=marker_missing,
         stray_markers=stray,
     )
+
+
+_LEADING_MARKER_RE = re.compile(rf"^\s*[{re.escape(_DECORATION)}]*{re.escape(CRISIS_MARKER)}[{re.escape(_DECORATION)}]*")
+
+
+def strip_crisis_markers(text: str) -> str:
+    """관측 기록용으로 글에서 표지를 지운다. 표지가 없으면 받은 글을 그대로 돌려준다.
+
+    표지 줄과 글 맨 앞의 표지만 지운다. 프롬프트 본문처럼 문장 안에 표지 이름이 나오는 글은
+    건드리지 않는다(템플릿 4절이 표지를 문장 안에서 설명한다).
+    """
+    if CRISIS_MARKER not in text:
+        return text
+    cleaned, line_count = _MARKER_LINE_RE.subn("", text)
+    cleaned, leading_count = _LEADING_MARKER_RE.subn("", cleaned)
+    if not (line_count or leading_count):
+        return text
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def mask_crisis_markers(*, data: Any, **_kwargs: Any) -> Any:
+    """Langfuse 마스크 함수. 관측 input·output·metadata에 든 표지를 지운다.
+
+    채팅 본문은 공급자 어댑터와 `langfuse.openai` 자동 계측이 게이트를 지나기 전의 원문을
+    generation output으로 남긴다. 그 기록에 기계용 표지가 남지 않게 SDK 단계에서 지운다.
+    표지가 없는 글은 그대로 두므로 다른 기능의 관측은 바뀌지 않는다.
+    """
+    if isinstance(data, str):
+        return strip_crisis_markers(data)
+    if isinstance(data, dict):
+        return {key: mask_crisis_markers(data=value) for key, value in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [mask_crisis_markers(data=item) for item in data]
+    return data

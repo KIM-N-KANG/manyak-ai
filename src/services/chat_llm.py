@@ -428,7 +428,7 @@ async def stream_chat_turn(
         for parsed in [*release(gate.flush(), completing=True), *label_parser.flush()]:
             yield parsed
 
-        verdict = finalize(gate.turn_kind, full)
+        verdict = finalize(gate.turn_kind, full, gate_stray_markers=gate.stray_markers)
         if verdict.marker_missing or verdict.stray_markers:
             # 본문은 남기지 않는다. 표지 준수율을 세는 신호다.
             logger.warning(
