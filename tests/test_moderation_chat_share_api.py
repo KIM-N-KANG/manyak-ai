@@ -155,7 +155,9 @@ async def test_malformed_request_is_422(client, complete, change):
     complete.assert_not_awaited()
 
 
-async def test_langfuse_records_sizes_and_result_but_not_conversation_text(client, complete, monkeypatch):
+@pytest.fixture
+def recorded_spans(monkeypatch):
+    """실제 observe_request·observe_model_call을 가짜 SDK에 연결해 기록된 모든 관측을 모은다."""
     import langfuse
     import src.core.langfuse as lf
 
@@ -174,6 +176,11 @@ async def test_langfuse_records_sizes_and_result_but_not_conversation_text(clien
     monkeypatch.setattr(lf._state, "enabled", True)
     monkeypatch.setattr(langfuse, "get_client", lambda: SimpleNamespace(start_as_current_observation=start))
     monkeypatch.setattr(langfuse, "propagate_attributes", propagate)
+    return spans
+
+
+async def test_langfuse_records_sizes_and_result_but_not_conversation_text(client, complete, recorded_spans):
+    spans = recorded_spans
     response = await client.post(URL, json=CONVERSATION)
     assert response.status_code == 200
     assert [span["name"] for span in spans] == ["공유 대화 검수", "검수 모델 호출"]
@@ -185,3 +192,35 @@ async def test_langfuse_records_sizes_and_result_but_not_conversation_text(clien
     metadata = {key: value for span in spans for update in span["updates"] for key, value in update.get("metadata", {}).items()}
     assert metadata["share_id"] == CONVERSATION["shareId"]
     assert set(metadata["prompt_versions"]) == {"MODERATION", "CHAT_SHARE_MODERATION_INPUT"}
+
+
+async def test_langfuse_drops_rejection_reason_that_quotes_conversation(client, complete, recorded_spans):
+    """QA 지적 재현: 모델이 사유에 대화 문장을 인용해도 관측 기록에는 경로와 기준 코드만 남는다."""
+    quoted = f"'{SECRET_LINE}'라는 문장이 마약 사용을 권함."
+    complete.side_effect = [
+        output(text="not json"),  # 첫 호출 실패로 calls 메타데이터에 두 건이 쌓이게 한다.
+        output("REJECTED", [{"path": "turns[0].aiOutput", "rule": "DRUGS", "reason": quoted}]),
+    ]
+    response = await client.post(URL, json=CONVERSATION)
+    # API 응답의 사유는 계약대로 그대로 돌려준다.
+    assert response.json()["issues"][0]["reason"] == quoted
+    recorded = json.dumps(recorded_spans, ensure_ascii=False, default=str)
+    assert SECRET_LINE not in recorded and "마약 사용을 권함" not in recorded
+    summary = {"decision": "REJECTED", "error_code": None, "issues": [{"path": "turns[0].aiOutput", "rule": "DRUGS"}]}
+    outputs = [update["output"] for span in recorded_spans for update in span["updates"] if "output" in update]
+    assert outputs == [summary, summary]  # 성공한 모델 호출 span과 요청 trace
+    calls = next(update["metadata"]["calls"] for update in recorded_spans[0]["updates"]
+                 if "calls" in update.get("metadata", {}))
+    assert [call["result"] for call in calls] == [None, summary]
+    assert calls[0]["error_type"] == "InvalidModerationResponse"
+
+
+async def test_story_response_schema_does_not_expose_chat_share_error_code(client):
+    schemas = (await client.get("/openapi.json")).json()["components"]["schemas"]
+
+    def error_codes(name):
+        field = schemas[name]["properties"]["error_code"]
+        return {value for option in field.get("anyOf", [field]) for value in option.get("enum", [])}
+
+    assert "INPUT_TOO_LARGE" not in error_codes("StoryModerationResponse")
+    assert error_codes("ChatShareModerationResponse") == {"MODEL_CALL_FAILED", "INPUT_TOO_LARGE"}

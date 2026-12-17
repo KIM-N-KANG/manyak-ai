@@ -10,8 +10,9 @@ Rule = Literal[
     "GAMBLING_PROMOTION",
 ]
 ImageErrorCode = Literal["IMAGE_DOWNLOAD_FAILED", "IMAGE_INVALID", "IMAGE_UNREADABLE"]
-# INPUT_TOO_LARGE는 공유 대화 검수에서만 쓴다. 상한을 넘은 대화는 모델을 부르지 않고 반려한다.
-ErrorCode = Literal[ImageErrorCode, "MODEL_CALL_FAILED", "INPUT_TOO_LARGE"]
+ErrorCode = Literal[ImageErrorCode, "MODEL_CALL_FAILED"]
+# 공유 대화 검수 전용. 게시물 검수 응답 스키마에 INPUT_TOO_LARGE가 섞이지 않게 따로 둔다.
+ChatShareErrorCode = Literal["MODEL_CALL_FAILED", "INPUT_TOO_LARGE"]
 
 
 class ModelIssue(BaseModel):
@@ -43,6 +44,15 @@ class ModerationResult(BaseModel):
     decision: Literal["APPROVED", "REJECTED"]
     issues: list[ModerationIssue] = Field(default_factory=list)
     error_code: ErrorCode | None = None
+    image_errors: list[ModerationImageFailure] = Field(default_factory=list)
+
+
+class ChatShareModerationResult(BaseModel):
+    """공유 대화 검수 결과. 게시물 검수와 같은 4필드이며 image_errors는 항상 빈 배열이다."""
+
+    decision: Literal["APPROVED", "REJECTED"]
+    issues: list[ModerationIssue] = Field(default_factory=list)
+    error_code: ChatShareErrorCode | None = None
     image_errors: list[ModerationImageFailure] = Field(default_factory=list)
 
 

@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, field_validator
 from pydantic.alias_generators import to_camel
 
-from src.services.moderation.models import ModerationResult
+from src.services.moderation.models import ChatShareModerationResult, ModerationResult
 
 
 def _parse_uuid(value: object) -> object:
@@ -114,5 +114,5 @@ class ChatShareModerationRequest(_ModerationInput):
         return _parse_uuid(value)
 
 
-class ChatShareModerationResponse(ModerationResult):
+class ChatShareModerationResponse(ChatShareModerationResult):
     """게시물 검수와 같은 4필드다. image_errors는 항상 빈 배열이다."""

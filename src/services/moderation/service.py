@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 
 from pydantic import JsonValue
@@ -22,9 +23,12 @@ from src.services.moderation.input import ModerationInput, prepare_input
 from src.services.moderation.limits import (
     MAX_CHAT_SHARE_CHARS, MAX_CHAT_SHARE_TURNS, ModerationRequestTooLarge, validate_request_size,
 )
-from src.services.moderation.models import ImageErrorCode, ModelDecision, ModerationCall, ModerationImageFailure, ModerationResult, failure
+from src.services.moderation.models import (
+    ChatShareModerationResult, ImageErrorCode, ModelDecision, ModerationCall, ModerationImageFailure, ModerationResult,
+    failure,
+)
 from src.services.moderation.prompt import build_chat_share_messages, build_messages
-from src.services.moderation.observation import without_media
+from src.services.moderation.observation import without_media, without_reasons
 from src.services.moderation.response import InvalidModerationResponse, parse_response
 
 logger = logging.getLogger(__name__)
@@ -55,10 +59,12 @@ def _representative_code(errors: list[ModerationImageFailure]) -> ImageErrorCode
 async def _call_models(
     requests: tuple[LlmRequest, ...], inputs: ModerationInput, *, deadline: float,
     calls: list[ModerationCall] | None, feature: str, observation_input: JsonValue,
+    observation_output: Callable[[ModerationResult], JsonValue],
 ) -> ModerationResult | None:
     """기본·대체 모델을 남은 시간 안에서 차례로 부른다. 모두 실패하면 None을 반환한다.
 
-    observation_input은 Langfuse 호출 기록에 남길 입력이다. 호출부가 민감한 원문을 걸러서 넘긴다.
+    observation_input·observation_output은 Langfuse 호출 기록에 남길 입력과 결과 요약이다.
+    호출부가 민감한 원문을 걸러서 넘긴다.
     """
     loop = asyncio.get_running_loop()
     for attempt, request in enumerate(requests):
@@ -91,7 +97,7 @@ async def _call_models(
                     input_tokens=result.usage.input_tokens, output_tokens=result.usage.output_tokens,
                 )
                 response = parse_response(result, inputs)
-                observation.set_output(without_media(response.model_dump(mode="json")))
+                observation.set_output(observation_output(response))
                 call.result = response
                 if response.error_code == "IMAGE_UNREADABLE":
                     capture_ai_exception(
@@ -169,13 +175,14 @@ async def moderate_story(
             "images": [{"path": image.path, "content_type": image.content_type,
                         "size_bytes": len(image.data)} for image in prepared.images],
         },
+        observation_output=lambda response: without_media(response.model_dump(mode="json")),
     )
     return merge_errors(response or failure("MODEL_CALL_FAILED"))
 
 
 async def moderate_chat_share(
     conversation: dict[str, JsonValue], *, calls: list[ModerationCall] | None = None,
-) -> ModerationResult:
+) -> ChatShareModerationResult:
     """공유할 대화의 검수 결과를 반환한다. 상한을 넘거나 판정하지 못하면 반려한다(fail closed)."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.moderation_request_timeout
@@ -184,14 +191,20 @@ async def moderate_chat_share(
     assert isinstance(turns, list)
     if len(turns) > MAX_CHAT_SHARE_TURNS or chars > MAX_CHAT_SHARE_CHARS:
         logger.warning("공유 대화 검수 상한 초과 turns=%s chars=%s", len(turns), chars)
-        return failure("INPUT_TOO_LARGE")
+        return ChatShareModerationResult(decision="REJECTED", error_code="INPUT_TOO_LARGE")
     if not inputs.paths:
         # 공유 화면에 보일 글이 없으면 판정할 내용도 없다. 모델을 부르지 않고 승인한다.
-        return ModerationResult(decision="APPROVED")
+        return ChatShareModerationResult(decision="APPROVED")
     response = await _call_models(
         _requests(build_chat_share_messages(inputs)), inputs, deadline=deadline, calls=calls,
         feature=FEATURE_CHAT_SHARE_MODERATION,
         # 대화 원문은 호출 기록에 남기지 않는다. 크기만 남긴다.
         observation_input={"turn_count": len(turns), "char_count": chars},
+        # 사유는 대화 문장을 인용할 수 있어 경로와 기준 코드만 남긴다.
+        observation_output=without_reasons,
     )
-    return response or failure("MODEL_CALL_FAILED")
+    if response is None:
+        return ChatShareModerationResult(decision="REJECTED", error_code="MODEL_CALL_FAILED")
+    # 글 경로만 있어 이미지 오류가 생기지 않는다(판독 실패 표시는 응답 검사에서 대체 호출로 넘어간다).
+    assert response.error_code is None and not response.image_errors
+    return ChatShareModerationResult(decision=response.decision, issues=response.issues)
