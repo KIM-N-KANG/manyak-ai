@@ -10,7 +10,8 @@ Rule = Literal[
     "GAMBLING_PROMOTION",
 ]
 ImageErrorCode = Literal["IMAGE_DOWNLOAD_FAILED", "IMAGE_INVALID", "IMAGE_UNREADABLE"]
-ErrorCode = Literal[ImageErrorCode, "MODEL_CALL_FAILED"]
+# INPUT_TOO_LARGE는 공유 대화 검수에서만 쓴다. 상한을 넘은 대화는 모델을 부르지 않고 반려한다.
+ErrorCode = Literal[ImageErrorCode, "MODEL_CALL_FAILED", "INPUT_TOO_LARGE"]
 
 
 class ModelIssue(BaseModel):
