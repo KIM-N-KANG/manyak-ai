@@ -14,7 +14,7 @@ def prepare_chat_share_input(conversation: dict[str, JsonValue]) -> tuple[Modera
     """모델에 보낼 대화와 판정 가능한 경로, 상한 판단용 글자 수를 반환한다.
 
     글자 수는 서버와 맞춘 계약대로 받은 문자열 그대로(마커를 지우기 전) 코드 포인트 수를 더한다.
-    shareId 같은 관측용 ID와 모르는 필드는 모델 입력에서 뺀다. 빈 글은 경로로 만들지 않는다.
+    shareId(라우터가 미리 뺀다)와 모르는 필드는 모델 입력에서 뺀다. 빈 글은 경로로 만들지 않는다.
     """
     post: dict[str, JsonValue] = {}
     paths: dict[str, Literal["TEXT", "IMAGE"]] = {}

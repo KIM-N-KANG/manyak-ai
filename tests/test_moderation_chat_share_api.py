@@ -1,10 +1,12 @@
 """KNK-2495: 공유 대화 검수 API를 실제 공급자 호출 없이 검증한다."""
 
 import json
+import logging
 from contextlib import contextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -190,8 +192,35 @@ async def test_langfuse_records_sizes_and_result_but_not_conversation_text(clien
     for text in (SECRET_LINE, "등불을 켠다", "폭풍이 몰려오는", "등대지기의 밤"):
         assert text not in recorded
     metadata = {key: value for span in spans for update in span["updates"] for key, value in update.get("metadata", {}).items()}
-    assert metadata["share_id"] == CONVERSATION["shareId"]
+    assert "share_id" not in metadata
     assert set(metadata["prompt_versions"]) == {"MODERATION", "CHAT_SHARE_MODERATION_INPUT"}
+
+
+@pytest.mark.parametrize("model_fails", [False, True])
+async def test_share_id_is_not_recorded_anywhere(client, complete, recorded_spans, caplog, monkeypatch, model_fails):
+    """회귀(#228): shareId는 열람 토큰이라(ANALYTICS 4-2-14) Langfuse·로그·Sentry 어디에도 남기지 않는다.
+
+    성공 경로와 두 모델이 모두 실패해 경고 로그와 Sentry 보고가 남는 경로를 함께 본다.
+    """
+    share_id = str(uuid4())
+    sentry_reports = []
+    monkeypatch.setattr(service, "capture_ai_exception",
+                        lambda exc, **fields: sentry_reports.append({"exc": repr(exc), **fields}))
+    if model_fails:
+        complete.side_effect = [LlmUnavailable("down", provider="openai", model="a"), output(text="not json")]
+    caplog.set_level(logging.DEBUG)
+    response = await client.post(URL, json={**CONVERSATION, "shareId": share_id})
+    assert response.status_code == 200
+    assert response.json()["decision"] == ("REJECTED" if model_fails else "APPROVED")
+    assert recorded_spans and len(sentry_reports) == (2 if model_fails else 0)
+    if model_fails:
+        assert caplog.records  # 실패 경로는 실제로 로그를 남긴다.
+    recorded = json.dumps([recorded_spans, sentry_reports], ensure_ascii=False, default=str)
+    logged = "\n".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+    assert "share_id" not in recorded
+    # 원문은 물론 앞자리 일부도 남지 않는다.
+    for leaked in (share_id, share_id.split("-")[0], share_id.replace("-", "")):
+        assert leaked not in recorded and leaked not in logged
 
 
 async def test_langfuse_drops_rejection_reason_that_quotes_conversation(client, complete, recorded_spans):
