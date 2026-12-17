@@ -157,6 +157,29 @@ async def test_malformed_request_is_422(client, complete, change):
     complete.assert_not_awaited()
 
 
+@pytest.mark.parametrize("change, loc", [
+    (lambda c: c["turns"][0].update(userInput=3), ["body", "turns", 0, "userInput"]),
+    (lambda c: c["turns"].append("턴이 아닌 글"), ["body", "turns", 2]),
+    (lambda c: c.pop("shareId"), ["body", "shareId"]),
+    (lambda c: c.update(shareId="not-a-uuid-" + c["shareId"]), ["body", "shareId"]),
+])
+async def test_malformed_request_422_keeps_error_location_without_echoing_input(client, complete, caplog, change, loc):
+    """회귀: 422 응답 본문과 로그에 대화 원문과 shareId를 되돌려 주지 않고 오류 위치와 종류만 남긴다."""
+    conversation = deepcopy(CONVERSATION)
+    share_id = conversation["shareId"] = str(uuid4())
+    change(conversation)
+    caplog.set_level(logging.DEBUG)
+    response = await client.post(URL, json=conversation)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert any(error["loc"] == loc and error["type"] for error in detail)
+    assert all(set(error) <= {"type", "loc", "msg"} for error in detail)
+    logged = "\n".join(f"{record.getMessage()} {record.__dict__}" for record in caplog.records)
+    for leaked in (share_id, share_id.split("-")[0], SECRET_LINE, "등불을 켠다", "등대지기의 밤", "턴이 아닌 글"):
+        assert leaked not in response.text and leaked not in logged
+    complete.assert_not_awaited()
+
+
 @pytest.fixture
 def recorded_spans(monkeypatch):
     """실제 observe_request·observe_model_call을 가짜 SDK에 연결해 기록된 모든 관측을 모은다."""
