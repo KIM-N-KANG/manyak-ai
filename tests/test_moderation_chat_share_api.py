@@ -1,0 +1,226 @@
+"""KNK-2495: 공유 대화 검수 API를 실제 공급자 호출 없이 검증한다."""
+
+import json
+from contextlib import contextmanager
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from src.services.llm.base import LlmResult, LlmUnavailable, TokenUsage
+from src.services.moderation import service
+from src.services.moderation.limits import MAX_CHAT_SHARE_CHARS, MAX_CHAT_SHARE_TURNS
+
+URL = "/api/v1/moderation/chat-share"
+SECRET_LINE = "비밀스러운 대화 원문 한 줄"
+CONVERSATION = {
+    "shareId": "22222222-2222-4222-8222-222222222222",
+    "storyTitle": "등대지기의 밤",
+    "prologue": "폭풍이 몰려오는 섬의 등대.",
+    "turns": [
+        {"userInput": "등불을 켠다.", "aiOutput": f"[[https://cdn.example.com/c.png]]\n\n등대지기: {SECRET_LINE}",
+         "createdAt": "2026-12-17T00:00:00Z"},
+        {"userInput": "배를 부른다.", "aiOutput": "멀리서 뱃고동이 울렸다.", "reachedEnding": "무사한 귀항"},
+    ],
+}
+
+
+def output(decision="APPROVED", issues=None, text=None):
+    return LlmResult(
+        text=json.dumps({"decision": decision, "issues": issues or []}) if text is None else text,
+        model="test", provider="openai", usage=TokenUsage(input_tokens=10, output_tokens=5), finish_reason="stop",
+    )
+
+
+@pytest.fixture
+def complete(monkeypatch):
+    mock = AsyncMock(return_value=output())
+    monkeypatch.setattr(service.llm, "complete", mock)
+    return mock
+
+
+async def test_approval_sends_text_only_without_ids_markers_or_unknown_fields(client, complete):
+    response = await client.post(URL, json=CONVERSATION)
+    assert response.status_code == 200
+    assert response.json() == {"decision": "APPROVED", "issues": [], "error_code": None, "image_errors": []}
+    assert list(response.json()) == ["decision", "issues", "error_code", "image_errors"]
+    messages = complete.call_args.args[0].messages
+    assert len(messages[1]["content"]) == 1  # 이미지 없이 글 한 덩어리만 보낸다.
+    text = messages[1]["content"][0]["text"]
+    assert SECRET_LINE in text and '"reachedEnding": "무사한 귀항"' in text
+    assert CONVERSATION["shareId"] not in text
+    assert "cdn.example.com" not in text and "createdAt" not in text
+    complete.assert_awaited_once()
+
+
+async def test_content_rejection_returns_turn_path(client, complete):
+    complete.return_value = output("REJECTED", [
+        {"path": "turns[0].aiOutput", "rule": "DRUGS", "reason": "마약 사용을 권장함."},
+    ])
+    response = await client.post(URL, json=CONVERSATION)
+    assert response.json() == {
+        "decision": "REJECTED",
+        "issues": [{"path": "turns[0].aiOutput", "type": "TEXT", "rule": "DRUGS", "reason": "마약 사용을 권장함."}],
+        "error_code": None, "image_errors": [],
+    }
+
+
+async def test_undecidable_conversation_is_rejected_not_approved(client, complete):
+    """두 모델 모두 판정하지 못하면 공유를 열지 않도록 반려한다(fail closed)."""
+    complete.side_effect = [LlmUnavailable("down", provider="openai", model="a"), output(text="not json")]
+    response = await client.post(URL, json=CONVERSATION)
+    assert response.status_code == 200
+    assert response.json() == {"decision": "REJECTED", "issues": [], "error_code": "MODEL_CALL_FAILED", "image_errors": []}
+    assert complete.await_count == 2
+
+
+async def test_rejection_on_unknown_path_falls_back_and_never_approves(client, complete):
+    # 존재하지 않는 경로만 든 반려는 근거가 없어 대체 모델로 넘어가고, 그것도 실패하면 반려한다.
+    bad = output("REJECTED", [{"path": "turns[9].aiOutput", "rule": "DRUGS", "reason": "사유"}])
+    complete.side_effect = [bad, bad]
+    response = await client.post(URL, json=CONVERSATION)
+    assert response.json()["decision"] == "REJECTED"
+    assert response.json()["error_code"] == "MODEL_CALL_FAILED"
+
+
+async def test_too_many_turns_is_rejected_without_model_call(client, complete):
+    conversation = deepcopy(CONVERSATION)
+    conversation["turns"] = [{"userInput": "가", "aiOutput": "나"}] * (MAX_CHAT_SHARE_TURNS + 1)
+    response = await client.post(URL, json=conversation)
+    assert response.status_code == 200
+    assert response.json() == {"decision": "REJECTED", "issues": [], "error_code": "INPUT_TOO_LARGE", "image_errors": []}
+    complete.assert_not_awaited()
+
+
+async def test_turn_limit_itself_is_allowed(client, complete):
+    conversation = deepcopy(CONVERSATION)
+    conversation["turns"] = [{"userInput": "가", "aiOutput": "나"}] * MAX_CHAT_SHARE_TURNS
+    response = await client.post(URL, json=conversation)
+    assert response.json()["decision"] == "APPROVED"
+
+
+async def test_too_much_text_is_rejected_without_model_call(client, complete):
+    conversation = {"shareId": CONVERSATION["shareId"], "turns": [
+        {"userInput": "", "aiOutput": "가" * MAX_CHAT_SHARE_CHARS},
+        {"userInput": "나", "aiOutput": ""},
+    ]}
+    response = await client.post(URL, json=conversation)
+    assert response.json()["error_code"] == "INPUT_TOO_LARGE"
+    complete.assert_not_awaited()
+
+
+async def test_text_limit_counts_raw_strings_including_image_markers(client, complete):
+    """계약 v2: 글자 수는 마커를 지우기 전 문자열의 코드 포인트 수이고 null은 0으로 센다."""
+    marker = "[[https://cdn.example.com/a.png]]\n\n"
+    at_limit = {"shareId": CONVERSATION["shareId"], "storyTitle": None, "turns": [
+        {"userInput": "가", "aiOutput": marker + "나" * (MAX_CHAT_SHARE_CHARS - 1 - len(marker)), "reachedEnding": None},
+    ]}
+    response = await client.post(URL, json=at_limit)
+    assert response.json()["decision"] == "APPROVED"
+    over = deepcopy(at_limit)
+    over["turns"][0]["userInput"] = "가😀"  # 이모지 하나도 한 글자다.
+    response = await client.post(URL, json=over)
+    assert response.json()["error_code"] == "INPUT_TOO_LARGE"
+    complete.assert_awaited_once()
+
+
+async def test_zero_turns_judges_title_and_prologue(client, complete):
+    response = await client.post(URL, json={**CONVERSATION, "turns": []})
+    assert response.json()["decision"] == "APPROVED"
+    text = complete.call_args.args[0].messages[1]["content"][0]["text"]
+    assert "등대지기의 밤" in text and '"turns": []' in text
+
+
+@pytest.mark.parametrize("title, prologue", [(None, None), ("", "  "), (None, "")])
+async def test_no_visible_text_is_approved_without_model_call(client, complete, title, prologue):
+    conversation = {"shareId": CONVERSATION["shareId"], "storyTitle": title, "prologue": prologue, "turns": []}
+    response = await client.post(URL, json=conversation)
+    assert response.json() == {"decision": "APPROVED", "issues": [], "error_code": None, "image_errors": []}
+    complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: c.pop("turns"),
+    lambda c: c.pop("shareId"),
+    lambda c: c.update(shareId="not-a-uuid"),
+    lambda c: c["turns"][0].pop("aiOutput"),
+    lambda c: c["turns"][0].update(userInput=3),
+])
+async def test_malformed_request_is_422(client, complete, change):
+    conversation = deepcopy(CONVERSATION)
+    change(conversation)
+    response = await client.post(URL, json=conversation)
+    assert response.status_code == 422
+    complete.assert_not_awaited()
+
+
+@pytest.fixture
+def recorded_spans(monkeypatch):
+    """실제 observe_request·observe_model_call을 가짜 SDK에 연결해 기록된 모든 관측을 모은다."""
+    import langfuse
+    import src.core.langfuse as lf
+
+    spans = []
+
+    @contextmanager
+    def start(**kwargs):
+        span = {**kwargs, "updates": []}
+        spans.append(span)
+        yield SimpleNamespace(update=lambda **fields: span["updates"].append(fields))
+
+    @contextmanager
+    def propagate(**kwargs):
+        yield
+
+    monkeypatch.setattr(lf._state, "enabled", True)
+    monkeypatch.setattr(langfuse, "get_client", lambda: SimpleNamespace(start_as_current_observation=start))
+    monkeypatch.setattr(langfuse, "propagate_attributes", propagate)
+    return spans
+
+
+async def test_langfuse_records_sizes_and_result_but_not_conversation_text(client, complete, recorded_spans):
+    spans = recorded_spans
+    response = await client.post(URL, json=CONVERSATION)
+    assert response.status_code == 200
+    assert [span["name"] for span in spans] == ["공유 대화 검수", "검수 모델 호출"]
+    assert spans[0]["input"] == {"turn_count": 2}
+    assert spans[1]["input"]["turn_count"] == 2 and "char_count" in spans[1]["input"]
+    recorded = json.dumps(spans, ensure_ascii=False, default=str)
+    for text in (SECRET_LINE, "등불을 켠다", "폭풍이 몰려오는", "등대지기의 밤"):
+        assert text not in recorded
+    metadata = {key: value for span in spans for update in span["updates"] for key, value in update.get("metadata", {}).items()}
+    assert metadata["share_id"] == CONVERSATION["shareId"]
+    assert set(metadata["prompt_versions"]) == {"MODERATION", "CHAT_SHARE_MODERATION_INPUT"}
+
+
+async def test_langfuse_drops_rejection_reason_that_quotes_conversation(client, complete, recorded_spans):
+    """QA 지적 재현: 모델이 사유에 대화 문장을 인용해도 관측 기록에는 경로와 기준 코드만 남는다."""
+    quoted = f"'{SECRET_LINE}'라는 문장이 마약 사용을 권함."
+    complete.side_effect = [
+        output(text="not json"),  # 첫 호출 실패로 calls 메타데이터에 두 건이 쌓이게 한다.
+        output("REJECTED", [{"path": "turns[0].aiOutput", "rule": "DRUGS", "reason": quoted}]),
+    ]
+    response = await client.post(URL, json=CONVERSATION)
+    # API 응답의 사유는 계약대로 그대로 돌려준다.
+    assert response.json()["issues"][0]["reason"] == quoted
+    recorded = json.dumps(recorded_spans, ensure_ascii=False, default=str)
+    assert SECRET_LINE not in recorded and "마약 사용을 권함" not in recorded
+    summary = {"decision": "REJECTED", "error_code": None, "issues": [{"path": "turns[0].aiOutput", "rule": "DRUGS"}]}
+    outputs = [update["output"] for span in recorded_spans for update in span["updates"] if "output" in update]
+    assert outputs == [summary, summary]  # 성공한 모델 호출 span과 요청 trace
+    calls = next(update["metadata"]["calls"] for update in recorded_spans[0]["updates"]
+                 if "calls" in update.get("metadata", {}))
+    assert [call["result"] for call in calls] == [None, summary]
+    assert calls[0]["error_type"] == "InvalidModerationResponse"
+
+
+async def test_story_response_schema_does_not_expose_chat_share_error_code(client):
+    schemas = (await client.get("/openapi.json")).json()["components"]["schemas"]
+
+    def error_codes(name):
+        field = schemas[name]["properties"]["error_code"]
+        return {value for option in field.get("anyOf", [field]) for value in option.get("enum", [])}
+
+    assert "INPUT_TOO_LARGE" not in error_codes("StoryModerationResponse")
+    assert error_codes("ChatShareModerationResponse") == {"MODEL_CALL_FAILED", "INPUT_TOO_LARGE"}

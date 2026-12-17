@@ -7,6 +7,11 @@ import json
 # https://api-docs.deepseek.com/guides/vision/
 MAX_REQUEST_BYTES = 48 * 1024 * 1024
 
+# 공유 대화 검수 상한. 대화를 잘라 보면 나머지가 검수 없이 공개되므로 넘으면 모델을 부르지 않고 반려한다.
+# 글자 상한은 기본 모델의 장문 단가 구간(272k 토큰)에 닿지 않게 잡았다(채팅 한 턴은 보통 600~1,300자).
+MAX_CHAT_SHARE_TURNS = 300
+MAX_CHAT_SHARE_CHARS = 250_000
+
 
 class ModerationRequestTooLarge(ValueError):
     """검수 요청 전체의 전송 용량이 제한을 넘었다."""

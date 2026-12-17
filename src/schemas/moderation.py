@@ -5,7 +5,17 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, field_validator
 from pydantic.alias_generators import to_camel
 
-from src.services.moderation.models import ModerationResult
+from src.services.moderation.models import ChatShareModerationResult, ModerationResult
+
+
+def _parse_uuid(value: object) -> object:
+    # FastAPI가 JSON을 dict로 파싱한 뒤 검증하므로 strict 모델에서도 UUID 문자열을 받는다.
+    if isinstance(value, str):
+        try:
+            return UUID(value)
+        except ValueError:
+            pass
+    return value
 
 
 class _ModerationInput(BaseModel):
@@ -74,14 +84,35 @@ class StoryModerationRequest(_ModerationInput):
     @field_validator("submission_id", mode="before")
     @classmethod
     def parse_submission_id(cls, value: object) -> object:
-        # FastAPI가 JSON을 dict로 파싱한 뒤 검증하므로 strict 모델에서도 UUID 문자열을 받는다.
-        if isinstance(value, str):
-            try:
-                return UUID(value)
-            except ValueError:
-                pass
-        return value
+        return _parse_uuid(value)
 
 
 class StoryModerationResponse(ModerationResult):
     """decision·issues·error_code·image_errors 순서와 빈 배열·null 필드를 유지한다."""
+
+
+class ChatShareTurn(_ModerationInput):
+    """공유 열람 화면에 보이는 한 턴. 인물 이미지 마커는 AI가 지우고 글만 검수한다."""
+
+    user_input: str
+    ai_output: str
+    reached_ending: str | None = None
+
+
+class ChatShareModerationRequest(_ModerationInput):
+    """공유 링크 발급 전 대화 검수 입력(KNK-2495). 턴 수·글자 상한은 서비스가 INPUT_TOO_LARGE로 반려한다."""
+
+    share_id: UUID
+    story_title: str | None = None
+    prologue: str | None = None
+    # 턴이 0개면 제목·프롤로그만 판정한다. 볼 글이 하나도 없으면 모델을 부르지 않고 승인한다.
+    turns: list[ChatShareTurn]
+
+    @field_validator("share_id", mode="before")
+    @classmethod
+    def parse_share_id(cls, value: object) -> object:
+        return _parse_uuid(value)
+
+
+class ChatShareModerationResponse(ChatShareModerationResult):
+    """게시물 검수와 같은 4필드다. image_errors는 항상 빈 배열이다."""
