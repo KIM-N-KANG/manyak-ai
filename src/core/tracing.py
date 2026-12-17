@@ -351,8 +351,8 @@ def record_image_moderation(
 ) -> None:
     """생성 이미지 검수 1건을 지표로 남긴다(KNK-2494). 지표가 꺼져 있으면 아무것도 하지 않는다.
 
-    결과 건수(outcome별), 검수 지연, 카테고리별 점수(통과 건 포함)만 싣는다 — 기준을 나중에
-    맞출 근거다. 이미지·프롬프트·URL은 받지도 않는다. 기록 실패는 검수 결과를 바꾸지 않는다.
+    결과 건수(outcome별), 검수 지연, 카테고리별 점수(통과 건 포함)만 싣는다. 기준을 나중에
+    맞출 근거다. 이미지, 프롬프트, URL은 받지도 않는다. 기록 실패는 검수 결과를 바꾸지 않는다.
     """
     if _state.meter_provider is None:
         return
@@ -370,7 +370,7 @@ def record_image_moderation(
         duration.record(duration_ms, attributes)  # type: ignore[attr-defined]
         for category, value in scores.items():
             score.record(value, {**attributes, "category": category})  # type: ignore[attr-defined]
-    except Exception as exc:  # noqa: BLE001 — 지표 실패가 이미지 응답을 막지 않는다.
+    except Exception as exc:  # noqa: BLE001. 지표 실패가 이미지 응답을 막지 않는다.
         logger.warning("이미지 검수 지표 기록 실패(%s)", type(exc).__name__)
 
 

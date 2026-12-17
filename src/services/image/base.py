@@ -71,7 +71,7 @@ class ImageBadRequest(ImageGenerationError):
 
 
 # 생성 결과 검수(KNK-2494) 예외. 기존 예외의 하위라 호출부는 지금의 실패 코드
-# (rejected·timeout·generation_failed)로 그대로 돌려준다. 메시지에는 카테고리 이름만 싣는다.
+# (rejected, timeout, generation_failed)로 그대로 돌려준다. 메시지에는 카테고리 이름만 싣는다.
 
 
 class ImageModerationBlocked(ImageBadRequest):
@@ -87,4 +87,4 @@ class ImageModerationTimeout(ImageTimeout):
 
 
 class ImageModerationUnavailable(ImageGenerationError):
-    """검수 호출 실패·응답 해석 실패. 이미지를 보여 주지 않는다."""
+    """검수 호출 실패 또는 응답 해석 실패. 이미지를 보여 주지 않는다."""

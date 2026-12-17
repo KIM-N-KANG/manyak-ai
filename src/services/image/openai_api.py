@@ -12,7 +12,6 @@ gpt-image-2 계열 모델을 OpenAI SDK로 호출한다. 하는 일은 넷이다
 
 import base64
 import binascii
-import hashlib
 import logging
 
 import httpx
@@ -44,7 +43,8 @@ logger = logging.getLogger(__name__)
 # 전송 실패 시 SDK 재시도 횟수. 텍스트 LLM과 같은 값(openai_sdk.py 참조).
 _MAX_RETRIES = 2
 
-# 공급자별 클라이언트 캐시. 텍스트 LLM과 같은 패턴(openai_sdk.py 참조).
+# 주소별 클라이언트 캐시. 키가 바뀌면 새로 만든다. 키는 비교만 하고 해시해 캐시 키로 쓰지 않는다.
+# 해시는 CodeQL이 비밀값의 약한 해시로 잡는다(KNK-2494).
 _clients: dict[str, AsyncOpenAI] = {}
 
 # 응답 형식. 요청 인자이자 관측 model_parameters·output 요약에 함께 적는 값이라 상수로 둔다.
@@ -96,24 +96,22 @@ def _usage_details(response: object) -> dict[str, int] | None:
     return details or None
 
 
-def _fingerprint(api_key: str) -> str:
-    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
-
-
 def _client(api_key: str, base_url: str | None) -> AsyncOpenAI:
     """OpenAI 클라이언트를 얻는다(없으면 만들어 캐시)."""
     from src.services.image.base import ImageGenerationError
 
     if not api_key or not api_key.strip():
         raise ImageGenerationError("이미지 생성에 필요한 OpenAI API 키가 설정되지 않았습니다.")
-    cache_key = f"{_fingerprint(api_key)}:{base_url or 'default'}"
-    if cache_key not in _clients:
-        _clients[cache_key] = AsyncOpenAI(
+    cache_key = base_url or "default"
+    client = _clients.get(cache_key)
+    if client is None or client.api_key != api_key:
+        client = AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             max_retries=_MAX_RETRIES,
         )
-    return _clients[cache_key]
+        _clients[cache_key] = client
+    return client
 
 
 async def generate(req: ImageRequest) -> ImageResult:

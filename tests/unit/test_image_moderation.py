@@ -1,8 +1,8 @@
 """생성 이미지 결과 검수 테스트(KNK-2494).
 
 실제 OpenAI SDK에 가짜 전송 계층(httpx.MockTransport)을 꽂아 이미지 생성과 moderation 응답을
-흉내 낸다. 걸림·호출 실패(fail closed)·시간 초과·통과와, 표지·인물·채팅 세 경로가 기존 실패
-코드로 돌려주는지, 로그·지표에 이미지와 프롬프트가 남지 않는지 검증한다.
+흉내 낸다. 걸림, 호출 실패(fail closed), 시간 초과, 통과와 표지, 인물, 채팅 세 경로가 기존 실패
+코드로 돌려주는지, 로그와 지표에 이미지와 프롬프트가 남지 않는지 검증한다.
 """
 
 import asyncio
@@ -93,7 +93,7 @@ async def _generate():
     return await generate_image(f"인물 그림 {SECRET_PROMPT_WORD}", purpose=IMAGE_PURPOSE_CHARACTER)
 
 
-# ── 통과·걸림 ─────────────────────────────────────────────────────────────────
+# ── 통과와 걸림 ─────────────────────────────────────────────────────────────────
 
 
 async def test_clean_image_passes_with_image_and_text_calls(provider) -> None:
@@ -174,7 +174,7 @@ async def test_moderation_http_error_fails_closed_without_retry(provider, which)
     with pytest.raises(ImageModerationUnavailable) as caught:
         await _generate()
     assert not isinstance(caught.value, ImageBadRequest)
-    assert fake.paths.count("/v1/moderations") == 2  # 재시도 없음(이미지·텍스트 각 1회)
+    assert fake.paths.count("/v1/moderations") == 2  # 재시도 없음(이미지와 텍스트 각 1회)
 
 
 async def test_moderation_timeout_fails_closed(provider, monkeypatch) -> None:
@@ -287,7 +287,7 @@ async def test_child_image_passes_when_clean(provider, monkeypatch) -> None:
     assert result.error is None and base64.b64decode(result.image_base64) == WEBP
 
 
-# ── 로그·지표 ─────────────────────────────────────────────────────────────────
+# ── 로그와 지표 ─────────────────────────────────────────────────────────────────
 
 
 async def test_logs_hold_only_categories_and_scores(provider, caplog) -> None:
@@ -409,3 +409,15 @@ def test_meter_provider_buckets_scores_between_zero_and_one(monkeypatch) -> None
         assert tuple(point.explicit_bounds) == tracing._SCORE_BUCKETS
     finally:
         provider.shutdown()
+
+
+def test_client_cache_reuses_per_address_and_renews_on_key_change(monkeypatch) -> None:
+    """이미지 클라이언트 캐시는 키를 해시하지 않고 비교만 한다(CodeQL 약한 해시 지적 대응)."""
+    monkeypatch.setattr(openai_api, "_clients", {})
+    first = openai_api._client("key-a", None)
+    assert openai_api._client("key-a", None) is first
+    second = openai_api._client("key-b", None)
+    assert second is not first and second.api_key == "key-b"
+    assert openai_api._client("key-b", "https://proxy.example.com/v1") is not second
+    with pytest.raises(ImageGenerationError):
+        openai_api._client(" ", None)

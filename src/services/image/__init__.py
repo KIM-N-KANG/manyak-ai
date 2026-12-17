@@ -5,7 +5,7 @@
 
 - base.py        — 요청·결과·공급자 중립 예외
 - openai_api.py  — OpenAI Images API 어댑터
-- moderation.py  — 생성 결과 검수(KNK-2494). 모든 생성 결과가 이 파일의 generate_image에서 검수를 지난다
+- moderation.py  : 생성 결과 검수(KNK-2494). 모든 생성 결과가 이 파일의 generate_image에서 검수를 지난다
 - __init__.py    — 모델 이름 → 어댑터 분기 (이 파일)
 """
 

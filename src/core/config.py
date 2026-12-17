@@ -84,8 +84,8 @@ class Settings(BaseSettings):
     # 백엔드가 presigned PUT을 발급하는 S3 호스트만 지정한다. 미설정 시 업로드 거부.
     image_upload_allowed_hosts: list[str] = []
 
-    # 생성 이미지 결과 검수(KNK-2494). 표지·인물·채팅 실시간 이미지를 돌려주기 전에 OpenAI
-    # omni-moderation으로 본다. 걸리거나 검수 호출이 실패·시간 초과하면 이미지를 버린다(fail closed).
+    # 생성 이미지 결과 검수(KNK-2494). 표지, 인물, 채팅 실시간 이미지를 돌려주기 전에 OpenAI
+    # omni-moderation으로 본다. 걸리거나 검수 호출이 실패하거나 시간 초과하면 이미지를 버린다(fail closed).
     image_moderation_enabled: bool = True
     image_moderation_model: str = "omni-moderation-latest"
     image_moderation_timeout: float = 10.0  # 검수 1건 전체 상한(초). 재시도 없음
