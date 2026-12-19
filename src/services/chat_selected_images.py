@@ -4,8 +4,9 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 
-from src.schemas.chat_turn import EVENT_ERROR, EVENT_TOKEN, ChatTurnRequest
+from src.schemas.chat_turn import EVENT_ERROR, EVENT_TOKEN, EVENT_TURN_KIND, ChatTurnRequest
 from src.services.chat_child_image import _collect, _pings_until_done
+from src.services.chat_crisis import TURN_KIND_CRISIS, TURN_KIND_STORY
 from src.services.chat_image_markers import strip_character_image_syntax
 from src.services.chat_image_selection import select_images
 from src.services.chat_llm import render_chat_images
@@ -22,6 +23,10 @@ async def _prepare(
     if completed["event"] == EVENT_ERROR:
         return completed, []
     text = strip_character_image_syntax(completed["ai_output"])
+    if completed.get("turn_kind") == TURN_KIND_CRISIS:
+        # 위기 안내 턴은 인물이 없어 이미지 선택 호출을 하지 않는다(KNK-2496).
+        rendered, stored, displayed = render_chat_images(text, [])
+        return {**completed, "ai_output": stored, "character_images": displayed}, rendered
     result = await select_images(
         character_images=req.character_images, history=req.history,
         user_input=req.user_input, ai_output=text, timeout=_SELECTION_TIMEOUT_SECONDS,
@@ -52,6 +57,7 @@ async def stream_with_selected_images(
     if completed["event"] == EVENT_ERROR:
         yield completed
         return
+    yield {"event": EVENT_TURN_KIND, "turn_kind": completed.get("turn_kind", TURN_KIND_STORY)}
     for event in rendered:
         if event["event"] != EVENT_TOKEN:
             yield event

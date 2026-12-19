@@ -118,3 +118,26 @@ async def test_disconnect_while_waiting_closes_body(monkeypatch, req):
     async with aclosing(service.stream_with_selected_images(pending(), req)) as stream:
         assert (await anext(stream))["event"] == "ping"
     assert stopped.is_set()
+
+
+async def test_crisis_notice_turn_skips_selection_and_sends_kind_first(monkeypatch, req):
+    # KNK-2496: 위기 안내 턴은 인물 이미지 선택 호출을 하지 않는다.
+    selecting = AsyncMock()
+    monkeypatch.setattr(service, "select_images", selecting)
+    notice = "세린: 이 줄이 있어도 이미지를 고르지 않는다."
+
+    async def crisis():
+        yield {"event": "completed", "ai_output": notice, "model": "t", "turn_kind": "CRISIS_NOTICE"}
+
+    result = [e async for e in service.stream_with_selected_images(crisis(), req)]
+    selecting.assert_not_awaited()
+    assert result[0] == {"event": "turn_kind", "turn_kind": "CRISIS_NOTICE"}
+    assert [e for e in result if e["event"] == "character_image"] == []
+    assert result[-1]["ai_output"] == notice
+    assert result[-1]["character_images"] == []
+
+
+async def test_story_turn_sends_story_kind_before_content(monkeypatch, req):
+    monkeypatch.setattr(service, "select_images", AsyncMock(return_value=ImageSelectionResult(images=[])))
+    result = await run(req, "세린: 안녕.")
+    assert result[0] == {"event": "turn_kind", "turn_kind": "STORY"}

@@ -62,6 +62,8 @@ FEATURE_CHARACTER_IMAGE = "character_image_generation"
 # 통로를 쓰지만 실패 원인(세로 크기 거부 등)을 따로 보려고 태그를 나눈다. AI 서버 전용 태그.
 FEATURE_THUMBNAIL_IMAGE = "thumbnail_image_generation"
 FEATURE_STORY_MODERATION = "story_moderation"
+# 채팅 공유 링크 발급 전 대화 검수(KNK-2495). AI 서버 전용 태그.
+FEATURE_CHAT_SHARE_MODERATION = "chat_share_moderation"
 
 # AN-4-7 실패 코드.
 ERROR_PROVIDER_TIMEOUT = "provider_timeout"
