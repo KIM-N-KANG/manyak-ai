@@ -19,6 +19,19 @@
 
 ---
 
+## v0.5.8 — 2026-12-23 배포 완료
+
+- 범위: KNK-2495 채팅 공유 대화 검수 API(#228, #231), KNK-2496 채팅 위기 안내(109) 규칙(#230)과 v0.5.7 뒤 dev에 쌓인 변경. 전체 목록은 [배포 PR #232](https://github.com/KIM-N-KANG/manyak-ai/pull/232)에 있다.
+  - 서버 v0.18.0보다 먼저 나갔다. 서버가 `POST /api/v1/moderation/chat-share`를 부르므로 순서가 바뀌면 모든 공유가 보류된다. 서버 v0.17.0은 새 `turn_kind` 이벤트를 무시한다.
+  - AI를 되돌려야 하면 서버를 먼저 되돌린다.
+- PR #232 → main `d239925`(Merge Commit). [운영 워크플로](https://github.com/KIM-N-KANG/manyak-ai/actions/runs/51133286077) 성공. 태그 `v0.5.8` → `d239925`. 역류 PR #233(Merge Commit).
+- 운영 검증: k3s `ai` 파드 교체와 재시작 0회, `/api/v1/health` 버전 0.5.8, `chat-share` 빈 본문 422 확인.
+- QA: `qa.sh` 종료코드 1. 유닛 1918 passed·10 skipped, 라이브 11 passed·1 failed. 실패는 `test_moderation_dataset_live`이며 검수용 이미지가 실행한 맥에 없어 **검수 데이터셋 실측은 미실시**다. 사용자 승인을 받고 배포했다.
+  - 운영 모델 이름으로 돌린 라이브는 9 passed·2 failed(`test_compile_story_live`, `test_storylines_live`: `Event loop is closed`)였다. 두 테스트는 따로 돌리면 통과한다.
+  - 위기 안내 평가 36건이 모두 기대대로 나왔다. 스토리 검수 요청 본문은 표본 글, 글과 이미지에서 v0.5.7과 같았다.
+  - `.env`에 운영 모델 이름을 넣고 유닛을 돌리면 42건이 실패한다. 유닛은 기본 모델을 전제로 하므로 기본값으로 돌린다.
+- 적대적 리뷰(계약·환경변수/기동·런타임): 차단 요인 없음.
+
 ## v0.5.5 — 2026-10-30 운영 배포 성공 (버전 표시 갱신 누락)
 
 - 범위: KNK-1780 대화 요약 compact API(#207), KNK-1922 선택지 행동 기준 강화(#209), KNK-1914 도메인 명세 참조·AI 동기화 도구 전환(#208), v0.5.4 배포 이력(#206).
