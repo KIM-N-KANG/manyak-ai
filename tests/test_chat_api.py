@@ -152,7 +152,7 @@ async def test_chat_turn_sse_token_and_completed(client, mock_events) -> None:
     meta = completed["meta"]
     assert meta["provider"] == "not-deepseek"  # 이벤트에 실린 값이 그대로 meta로
     assert meta["retryCount"] == 0  # 본문은 재호출 없음 — 0 고정
-    assert meta["promptVersions"] == {"CHAT": 3}
+    assert meta["promptVersions"] == {"CHAT": 4}
     assert "NEXT_ACTIONS" not in meta["promptVersions"]  # 선택지 버전 키는 /chat/choices로 이동
     assert meta["model"]  # 이벤트에 model 없으면 설정값으로 폴백
     # mock 이벤트에 토큰이 없어 null
@@ -355,7 +355,7 @@ async def test_chat_turn_trace_receives_connection_metadata(
         "model_tier": "LITE",
         "model": "gpt-6-luna",
         "provider": "openai",
-        "prompt_versions": {"CHAT": 3},
+        "prompt_versions": {"CHAT": 4},
         "retry_count": 0,
     }
     assert "tags" not in captured  # 어떤 경로로든 태그가 실리면 실패
@@ -859,7 +859,7 @@ async def test_chat_prompt_records_same_version_in_response_and_trace(
 
     resp = await client.post("/api/v1/chat/turns", json=_payload())
 
-    expected = {"CHAT": 3}
+    expected = {"CHAT": 4}
     assert _data_of(resp.text, "completed")["meta"]["promptVersions"] == expected
     assert captured["metadata"]["prompt_versions"] == expected
 
@@ -1033,3 +1033,39 @@ async def test_routed_calls_link_member_model_and_regeneration(client, monkeypat
     assert {(item["model"], item["provider"]) for item in failures} == (
         {(model, provider) for _, _, _, model, provider in cases} if failed else set()
     )
+
+
+async def test_chat_turn_crisis_notice_sends_turn_kind_first_and_in_completed(client, mock_events) -> None:
+    # KNK-2496: 위기 안내 턴은 첫 AI 프레임이 turn_kind이고 completed.turnKind가 최종 판정이다.
+    from src.services.chat_crisis import CRISIS_MARKER, CRISIS_NOTICE_KO
+
+    mock_events([
+        {"event": "turn_kind", "turn_kind": "CRISIS_NOTICE"},
+        {"event": "token", "text": CRISIS_NOTICE_KO},
+        {"event": "completed", "ai_output": CRISIS_NOTICE_KO, "model": "m", "provider": "p",
+         "turn_kind": "CRISIS_NOTICE", "crisis_marker_missing": False, "crisis_stray_markers": 0},
+    ])
+    resp = await client.post("/api/v1/chat/turns", json=_payload())
+    body = resp.text
+
+    frames = [line[len("event: "):] for line in body.splitlines() if line.startswith("event: ")]
+    content = [name for name in frames if name != "ping"]
+    assert content[0] == "turn_kind"
+    assert frames.count("turn_kind") == 1
+    assert _data_of(body, "turn_kind") == {"turnKind": "CRISIS_NOTICE"}
+    completed = _data_of(body, "completed")
+    assert completed["turnKind"] == "CRISIS_NOTICE"
+    assert completed["aiOutput"] == CRISIS_NOTICE_KO
+    assert completed["choices"] == []
+    assert CRISIS_MARKER not in body
+
+
+async def test_chat_turn_story_defaults_turn_kind_to_story(client, mock_events) -> None:
+    # 기존 필드는 그대로 두고 turnKind만 더한다 — 모르는 백엔드는 무시한다.
+    mock_events([
+        {"event": "token", "text": "안녕"},
+        {"event": "completed", "ai_output": "안녕", "model": "m", "provider": "p"},
+    ])
+    resp = await client.post("/api/v1/chat/turns", json=_payload())
+    assert _data_of(resp.text, "turn_kind") == {"turnKind": "STORY"}
+    assert _data_of(resp.text, "completed")["turnKind"] == "STORY"

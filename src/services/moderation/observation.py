@@ -2,7 +2,7 @@
 
 import re
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 _DATA_URI = re.compile(r"data:[^,\s]*;base64,", re.IGNORECASE)
 _WEB_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -23,3 +23,13 @@ def without_media(data: JsonValue) -> JsonValue:
             for key, value in data.items()
         }
     return data
+
+
+def without_reasons(result: BaseModel) -> JsonValue:
+    """공유 대화 검수 관측용 판정 요약. 대화 문장을 인용할 수 있는 자유 형식 reason은 뺀다."""
+    data = result.model_dump(mode="json")
+    return {
+        "decision": data["decision"],
+        "error_code": data["error_code"],
+        "issues": [{"path": issue["path"], "rule": issue["rule"]} for issue in data["issues"]],
+    }
